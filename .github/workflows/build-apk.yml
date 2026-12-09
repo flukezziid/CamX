@@ -20,6 +20,7 @@ jobs:
         run: |
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -n 1)
           yes | "$SDKMANAGER" --licenses || true
+
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -50,7 +51,7 @@ jobs:
           EOF
 
           cat << 'EOF' > gradle.properties
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
           android.useAndroidX=true
           kotlin.code.style=official
           android.nonTransitiveRClass=true
@@ -170,6 +171,7 @@ jobs:
           import android.provider.MediaStore
           import com.google.mlkit.vision.common.InputImage
           import com.google.mlkit.vision.segmentation.Segmentation
+          import com.google.mlkit.vision.segmentation.SegmentationMask
           import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
           import kotlinx.coroutines.Dispatchers
           import kotlinx.coroutines.suspendCancellableCoroutine
@@ -228,11 +230,15 @@ jobs:
               }
 
               suspend fun applyPortraitBokeh(source: Bitmap, fStop: Float): Bitmap = withContext(Dispatchers.Default) {
-                  val maskResult = suspendCancellableCoroutine { cont ->
+                  val maskResult: SegmentationMask = suspendCancellableCoroutine<SegmentationMask?> { cont ->
                       val input = InputImage.fromBitmap(source, 0)
                       segmenter.process(input)
-                          .addOnSuccessListener { mask -> cont.resume(mask) }
-                          .addOnFailureListener { cont.resume(null) }
+                          .addOnSuccessListener { mask ->
+                              if (cont.isActive) cont.resume(mask)
+                          }
+                          .addOnFailureListener {
+                              if (cont.isActive) cont.resume(null)
+                          }
                   } ?: return@withContext source
 
                   val blurRadius = ((9.0f - fStop).coerceIn(1f, 7.6f) * 2.2f).roundToInt().coerceIn(2, 16)
@@ -357,7 +363,6 @@ jobs:
           import android.hardware.camera2.CaptureRequest
           import android.os.Bundle
           import android.provider.MediaStore
-          import android.util.Range
           import android.widget.Toast
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.rememberLauncherForActivityResult
@@ -419,7 +424,9 @@ jobs:
           import java.util.Locale
           import kotlin.math.abs
           import kotlin.math.atan2
+          import kotlin.math.cos
           import kotlin.math.roundToInt
+          import kotlin.math.sin
 
           enum class CameraMode(val label: String) {
               PHOTO("PHOTO"),
@@ -521,7 +528,6 @@ jobs:
                   }
               }
 
-              // Horizon level sensor for Video mode
               DisposableEffect(Unit) {
                   val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
                   val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -540,7 +546,6 @@ jobs:
                   onDispose { sensorManager.unregisterListener(listener) }
               }
 
-              // Recording timer
               LaunchedEffect(isRecording) {
                   if (isRecording) {
                       recordSeconds = 0
@@ -553,7 +558,6 @@ jobs:
                   }
               }
 
-              // Bind CameraX + Camera2Interop (OIS + EIS + 4K60 probe)
               LaunchedEffect(currentMode, isBackCamera) {
                   val providerFuture = ProcessCameraProvider.getInstance(context)
                   providerFuture.addListener({
@@ -602,7 +606,6 @@ jobs:
                           imageCapture = imgCap
                           videoCapture = vidCap
 
-                          // Check whether Exynos 1480 HAL allows 60fps for 3rd-party stream
                           val fpsRanges = Camera2CameraInfo.from(boundCam.cameraInfo)
                               .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                           val supports60 = fpsRanges?.any { it.upper >= 60 } == true
@@ -639,7 +642,6 @@ jobs:
                       .background(ObsidianBlack)
                       .systemBarsPadding()
               ) {
-                  // TOP STATUS BAR
                   Box(
                       modifier = Modifier
                           .fillMaxWidth()
@@ -702,7 +704,6 @@ jobs:
                       }
                   }
 
-                  // VIEWFINDER
                   Box(
                       modifier = Modifier
                           .fillMaxWidth()
@@ -719,7 +720,6 @@ jobs:
                   ) {
                       AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
 
-                      // Horizon level line in Video mode
                       if (currentMode == CameraMode.VIDEO) {
                           val isLevel = abs(tiltDegrees) < 1.8f
                           Canvas(modifier = Modifier.fillMaxSize()) {
@@ -727,14 +727,13 @@ jobs:
                               val cy = size.height / 2f
                               val lineLen = size.width * 0.28f
                               val rad = Math.toRadians((-tiltDegrees).coerceIn(-25f, 25f).toDouble())
-                              val dx = (lineLen * kotlin.math.cos(rad)).toFloat()
-                              val dy = (lineLen * kotlin.math.sin(rad)).toFloat()
+                              val dx = (lineLen * cos(rad)).toFloat()
+                              val dy = (lineLen * sin(rad)).toFloat()
                               val color = if (isLevel) ChampagneGold else Color.White.copy(alpha = 0.65f)
                               drawLine(color, Offset(cx - dx, cy - dy), Offset(cx + dx, cy + dy), strokeWidth = if (isLevel) 3f else 1.8f)
                           }
                       }
 
-                      // Processing indicator
                       if (isProcessing) {
                           Box(
                               modifier = Modifier
@@ -748,7 +747,6 @@ jobs:
                           }
                       }
 
-                      // Zoom Selector Pill (1x, 2x, 3x, 4x)
                       Row(
                           modifier = Modifier
                               .align(Alignment.BottomCenter)
@@ -780,7 +778,6 @@ jobs:
                       }
                   }
 
-                  // CONTROL DECK
                   Column(
                       modifier = Modifier
                           .fillMaxWidth()
@@ -788,7 +785,6 @@ jobs:
                           .padding(top = 12.dp, bottom = 14.dp),
                       horizontalAlignment = Alignment.CenterHorizontally
                   ) {
-                      // Contextual slider: Aperture dial for Portrait Zoom, EV for Pro
                       when (currentMode) {
                           CameraMode.PORTRAIT_ZOOM -> {
                               Text(
@@ -819,7 +815,6 @@ jobs:
 
                       Spacer(Modifier.height(14.dp))
 
-                      // SHUTTER ROW
                       Row(
                           modifier = Modifier.fillMaxWidth().padding(horizontal = 36.dp),
                           horizontalArrangement = Arrangement.SpaceBetween,
@@ -836,7 +831,6 @@ jobs:
                               Icon(Icons.Default.Cameraswitch, contentDescription = "Switch", tint = Color.White, modifier = Modifier.size(20.dp))
                           }
 
-                          // Brushed Titanium Shutter Button
                           Box(
                               modifier = Modifier
                                   .size(76.dp)
@@ -947,7 +941,6 @@ jobs:
 
                       Spacer(Modifier.height(18.dp))
 
-                      // MODE SELECTOR
                       Row(
                           modifier = Modifier.fillMaxWidth(),
                           horizontalArrangement = Arrangement.SpaceEvenly
@@ -1014,7 +1007,6 @@ jobs:
                               strokeWidth = if (isMajor) 2.2f else 1.2f
                           )
                       }
-                      // Champagne Gold indicator needle
                       val needleX = size.width * offsetFraction
                       drawLine(
                           color = ChampagneGold,
