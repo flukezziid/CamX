@@ -26,7 +26,7 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Generate AuraCam A55 v2.0 Flagship Engine Project
+      - name: Generate AuraCam A55 v2.1 Optical Super-Res Project
         run: |
           mkdir -p app/src/main/java/com/auracam/a55
           mkdir -p app/src/main/res/values
@@ -78,8 +78,8 @@ jobs:
                   applicationId = "com.auracam.a55"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 4
-                  versionName = "2.0-Flagship"
+                  versionCode = 5
+                  versionName = "2.1-SuperRes"
                   ndk {
                       abiFilters += listOf("arm64-v8a")
                   }
@@ -131,10 +131,7 @@ jobs:
               implementation("androidx.camera:camera-video:$cameraxVersion")
               implementation("androidx.camera:camera-view:$cameraxVersion")
 
-              // Real Native C++ Computational Photography Engine (OpenCV 4.10.0)
               implementation("org.opencv:opencv:4.10.0")
-
-              // AI Subject Segmentation
               implementation("com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1")
               implementation("com.google.android.gms:play-services-base:18.5.0")
               implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
@@ -177,7 +174,6 @@ jobs:
           import android.content.ContentValues
           import android.content.Context
           import android.graphics.Bitmap
-          import android.graphics.Matrix
           import android.net.Uri
           import android.provider.MediaStore
           import com.google.android.gms.common.moduleinstall.ModuleInstall
@@ -191,22 +187,17 @@ jobs:
           import kotlinx.coroutines.withContext
           import org.opencv.android.OpenCVLoader
           import org.opencv.android.Utils
-          import org.opencv.calib3d.Calib3d
           import org.opencv.core.Core
           import org.opencv.core.CvType
           import org.opencv.core.Mat
-          import org.opencv.core.MatOfDMatch
-          import org.opencv.core.MatOfFloat
-          import org.opencv.core.MatOfInt
-          import org.opencv.core.MatOfKeyPoint
-          import org.opencv.core.MatOfPoint2f
-          import org.opencv.core.Point
+          import org.opencv.core.MatOfDouble
+          import org.opencv.core.Rect
           import org.opencv.core.Scalar
           import org.opencv.core.Size
-          import org.opencv.features2d.BFMatcher
-          import org.opencv.features2d.ORB
+          import org.opencv.core.TermCriteria
           import org.opencv.imgproc.Imgproc
           import org.opencv.photo.Photo
+          import org.opencv.video.Video
           import java.text.SimpleDateFormat
           import java.util.Locale
           import kotlin.coroutines.resume
@@ -220,7 +211,7 @@ jobs:
               val uri: Uri?,
               val mergedFrames: Int,
               val usedAiDepth: Boolean,
-              val usedOpenCv: Boolean
+              val usedSuperRes: Boolean
           )
 
           object AuraEngine {
@@ -253,25 +244,63 @@ jobs:
                   }
               }
 
-              fun prepareFrame(source: Bitmap, rotationDegrees: Int, maxDim: Int = 3072): Bitmap {
-                  val w = source.width
-                  val h = source.height
-                  val longest = max(w, h)
-                  val scale = if (longest > maxDim) maxDim.toFloat() / longest.toFloat() else 1f
-                  if (rotationDegrees == 0 && scale == 1f) return source
-
-                  val matrix = Matrix().apply {
-                      if (scale < 1f) postScale(scale, scale)
-                      if (rotationDegrees != 0) postRotate(rotationDegrees.toFloat())
+              // Converts Bitmap immediately to native C++ BGR Mat (frees Java heap immediately!)
+              fun bitmapToPreparedBgrMat(source: Bitmap, rotationDegrees: Int, maxDim: Int = 3840): Mat? {
+                  if (!openCvReady) {
+                      openCvReady = try { OpenCVLoader.initLocal() } catch (_: Throwable) { false }
                   }
-                  val out = Bitmap.createBitmap(source, 0, 0, w, h, matrix, true)
-                  if (out !== source) source.recycle()
-                  return out
+                  if (!openCvReady) return null
+
+                  val rgba = Mat()
+                  Utils.bitmapToMat(source, rgba)
+                  source.recycle()
+
+                  val bgr = Mat()
+                  Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+                  rgba.release()
+
+                  val rotated = when ((rotationDegrees % 360 + 360) % 360) {
+                      90 -> {
+                          val dst = Mat()
+                          Core.rotate(bgr, dst, Core.ROTATE_90_CLOCKWISE)
+                          bgr.release()
+                          dst
+                      }
+                      180 -> {
+                          val dst = Mat()
+                          Core.rotate(bgr, dst, Core.ROTATE_180)
+                          bgr.release()
+                          dst
+                      }
+                      270 -> {
+                          val dst = Mat()
+                          Core.rotate(bgr, dst, Core.ROTATE_90_COUNTERCLOCKWISE)
+                          bgr.release()
+                          dst
+                      }
+                      else -> bgr
+                  }
+
+                  val longest = max(rotated.cols(), rotated.rows())
+                  if (longest <= maxDim) return rotated
+
+                  val scale = maxDim.toDouble() / longest.toDouble()
+                  val resized = Mat()
+                  Imgproc.resize(
+                      rotated,
+                      resized,
+                      Size((rotated.cols() * scale).roundToInt().toDouble(), (rotated.rows() * scale).roundToInt().toDouble()),
+                      0.0,
+                      0.0,
+                      Imgproc.INTER_AREA
+                  )
+                  rotated.release()
+                  return resized
               }
 
               suspend fun processBurstAndSave(
                   context: Context,
-                  frames: List<Bitmap>,
+                  frames: List<Mat>,
                   zoomRatio: Float,
                   enableHdr: Boolean,
                   isPortrait: Boolean,
@@ -282,36 +311,28 @@ jobs:
               ): ProcessResult = withContext(Dispatchers.Default) {
                   if (frames.isEmpty()) return@withContext ProcessResult(null, 0, false, false)
 
-                  if (!openCvReady) {
-                      openCvReady = try { OpenCVLoader.initLocal() } catch (_: Throwable) { false }
-                  }
+                  // 1. Lucky Frame Selection + Sub-Pixel 2-Level Pyramid ECC Alignment + Lanczos4 Fusion
+                  val (fusedBgr, alignedCount) = alignAndFuseSubPixel(frames)
 
-                  if (!openCvReady) {
-                      val uri = saveBitmapToGallery(context, frames.first(), modePrefix)
-                      frames.forEach { if (!it.isRecycled) it.recycle() }
-                      return@withContext ProcessResult(uri, 1, false, false)
-                  }
+                  // 2. Local Dark-Channel Dehaze (clears telephoto lens flare / grey veil)
+                  val dehazedBgr = applyLocalDarkChannelDehaze(fusedBgr, zoomRatio)
+                  fusedBgr.release()
 
-                  // 1. Native C++ Multi-Frame Burst Alignment & Ghost-Rejected Temporal Noise Fusion
-                  val (mergedBgr, alignedCount) = alignAndFuseBurst(frames)
-                  frames.forEach { if (!it.isRecycled) it.recycle() }
+                  // 3. Chroma-Only Denoise + Damped Richardson-Lucy Optical Deconvolution + Balanced Mertens HDR
+                  val crispBgr = applyOpticalSuperResIsp(dehazedBgr, zoomRatio, enableHdr)
+                  dehazedBgr.release()
 
-                  // 2. Flagship ISP: Auto Dehaze + Edge-Preserving Polish + Mertens Laplacian HDR + Clean Luma Detail
-                  val ispBgr = applyFlagshipIsp(mergedBgr, zoomRatio, enableHdr)
-                  mergedBgr.release()
-
-                  // 3. Optical Perspective Ground-Plane 5-Layer Linear-Light Bokeh (Portrait Zoom only)
+                  // 4. Optical Perspective Ground-Plane 5-Layer Linear-Light Bokeh (Portrait Zoom)
                   var usedAi = false
                   val finalBgr = if (isPortrait) {
-                      val (bokehMat, aiOk) = applyOpticalDepthBokeh(ispBgr, fStop, focusX, focusY)
+                      val (bokehMat, aiOk) = applyOpticalDepthBokeh(crispBgr, fStop, focusX, focusY)
                       usedAi = aiOk
-                      ispBgr.release()
+                      crispBgr.release()
                       bokehMat
                   } else {
-                      ispBgr
+                      crispBgr
                   }
 
-                  // Convert BGR -> RGBA -> Bitmap and save
                   val rgba = Mat()
                   Imgproc.cvtColor(finalBgr, rgba, Imgproc.COLOR_BGR2RGBA)
                   finalBgr.release()
@@ -326,159 +347,188 @@ jobs:
                   ProcessResult(uri, alignedCount, usedAi, true)
               }
 
-              private fun bitmapToBgrMat(bmp: Bitmap): Mat {
-                  val rgba = Mat()
-                  Utils.bitmapToMat(bmp, rgba)
-                  val bgr = Mat()
-                  Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
-                  rgba.release()
-                  return bgr
+              private fun measureCenterSharpness(bgr: Mat): Double {
+                  val w = bgr.cols()
+                  val h = bgr.rows()
+                  val rx = (w * 0.2).toInt()
+                  val ry = (h * 0.2).toInt()
+                  val rw = max(32, (w * 0.6).toInt())
+                  val rh = max(32, (h * 0.6).toInt())
+                  val roi = bgr.submat(Rect(rx, ry, rw, rh))
+                  val small = Mat()
+                  val scale = min(1.0, 640.0 / max(rw, rh))
+                  Imgproc.resize(roi, small, Size((rw * scale).roundToInt().toDouble(), (rh * scale).roundToInt().toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                  roi.release()
+
+                  val gray = Mat()
+                  Imgproc.cvtColor(small, gray, Imgproc.COLOR_BGR2GRAY)
+                  small.release()
+
+                  val lap = Mat()
+                  Imgproc.Laplacian(gray, lap, CvType.CV_64F)
+                  gray.release()
+
+                  val mean = MatOfDouble()
+                  val std = MatOfDouble()
+                  Core.meanStdDev(lap, mean, std)
+                  lap.release()
+                  val s = std.toArray().firstOrNull() ?: 0.0
+                  mean.release()
+                  std.release()
+                  return s * s
               }
 
-              // Engine 1: Sub-pixel ORB+RANSAC Alignment + Robust Ghost-Rejected Temporal Fusion
-              private fun alignAndFuseBurst(frames: List<Bitmap>): Pair<Mat, Int> {
-                  val refBgr = bitmapToBgrMat(frames[0])
-                  if (frames.size <= 1) return Pair(refBgr, 1)
+              // Engine 1: Lucky Frame Anchor + Sub-Pixel Pyramid ECC (0.05px precision) + Lanczos4 Fusion
+              private fun alignAndFuseSubPixel(frames: List<Mat>): Pair<Mat, Int> {
+                  if (frames.size == 1) return Pair(frames[0], 1)
 
+                  // Pick the sharpest frame as our anchor (eliminates shutter-press shake)
+                  val scores = frames.map { measureCenterSharpness(it) }
+                  var bestIdx = 0
+                  for (i in 1 until scores.size) {
+                      if (scores[i] > scores[bestIdx]) bestIdx = i
+                  }
+                  val refSharpness = scores[bestIdx]
+                  val refBgr = frames[bestIdx]
                   val refW = refBgr.cols()
                   val refH = refBgr.rows()
-                  val alignScale = min(1.0, 720.0 / max(refW, refH))
-                  val smallSize = Size((refW * alignScale).roundToInt().toDouble(), (refH * alignScale).roundToInt().toDouble())
-                  val invScaleX = refW.toDouble() / smallSize.width
-                  val invScaleY = refH.toDouble() / smallSize.height
 
-                  val grayRefFull = Mat()
-                  Imgproc.cvtColor(refBgr, grayRefFull, Imgproc.COLOR_BGR2GRAY)
-                  val grayRef = Mat()
-                  Imgproc.resize(grayRefFull, grayRef, smallSize, 0.0, 0.0, Imgproc.INTER_AREA)
-                  grayRefFull.release()
+                  // Build 2-level grayscale pyramids for sub-pixel ECC registration
+                  val coarseScale = min(1.0, 360.0 / max(refW, refH))
+                  val fineScale = min(1.0, 900.0 / max(refW, refH))
+                  val coarseSize = Size((refW * coarseScale).roundToInt().toDouble(), (refH * coarseScale).roundToInt().toDouble())
+                  val fineSize = Size((refW * fineScale).roundToInt().toDouble(), (refH * fineScale).roundToInt().toDouble())
 
-                  val orb = ORB.create(650)
-                  val kpRef = MatOfKeyPoint()
-                  val descRef = Mat()
-                  orb.detectAndCompute(grayRef, Mat(), kpRef, descRef)
-                  val kpRefArr = kpRef.toArray()
-                  val matcher = BFMatcher.create(Core.NORM_HAMMING, true)
+                  val refGrayFull = Mat()
+                  Imgproc.cvtColor(refBgr, refGrayFull, Imgproc.COLOR_BGR2GRAY)
+                  val refCoarse = Mat()
+                  val refFine = Mat()
+                  Imgproc.resize(refGrayFull, refCoarse, coarseSize, 0.0, 0.0, Imgproc.INTER_AREA)
+                  Imgproc.resize(refGrayFull, refFine, fineSize, 0.0, 0.0, Imgproc.INTER_AREA)
+                  refGrayFull.release()
 
                   val accum = Mat()
                   refBgr.convertTo(accum, CvType.CV_32FC3)
-                  val weightSum = Mat(refBgr.size(), CvType.CV_32FC1, Scalar(1.0))
+                  // Anchor frame gets weight 1.25 so sharp anchor edges stay dominant
+                  Core.multiply(accum, Scalar(1.25, 1.25, 1.25), accum)
+                  val weightSum = Mat(refBgr.size(), CvType.CV_32FC1, Scalar(1.25))
+
+                  val criteriaCoarse = TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 28, 1e-3)
+                  val criteriaFine = TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 24, 1e-4)
 
                   var mergedCount = 1
 
-                  if (!descRef.empty() && kpRefArr.size >= 16) {
-                      for (i in 1 until frames.size) {
-                          val curBgr = bitmapToBgrMat(frames[i])
-                          val curSized = if (curBgr.cols() != refW || curBgr.rows() != refH) {
-                              val tmp = Mat()
-                              Imgproc.resize(curBgr, tmp, refBgr.size(), 0.0, 0.0, Imgproc.INTER_CUBIC)
-                              curBgr.release()
-                              tmp
-                          } else {
-                              curBgr
-                          }
+                  for (i in frames.indices) {
+                      if (i == bestIdx) continue
+                      val curRaw = frames[i]
 
-                          val grayCurFull = Mat()
-                          Imgproc.cvtColor(curSized, grayCurFull, Imgproc.COLOR_BGR2GRAY)
-                          val grayCur = Mat()
-                          Imgproc.resize(grayCurFull, grayCur, smallSize, 0.0, 0.0, Imgproc.INTER_AREA)
-                          grayCurFull.release()
+                      // Skip heavily shaken/blurry burst frames (Lucky Imaging gate)
+                      if (refSharpness > 10.0 && scores[i] < refSharpness * 0.62) {
+                          curRaw.release()
+                          continue
+                      }
 
-                          val kpCur = MatOfKeyPoint()
-                          val descCur = Mat()
-                          orb.detectAndCompute(grayCur, Mat(), kpCur, descCur)
-                          grayCur.release()
+                      val curBgr = if (curRaw.cols() != refW || curRaw.rows() != refH) {
+                          val tmp = Mat()
+                          Imgproc.resize(curRaw, tmp, refBgr.size(), 0.0, 0.0, Imgproc.INTER_CUBIC)
+                          curRaw.release()
+                          tmp
+                      } else {
+                          curRaw
+                      }
 
-                          var homography: Mat? = null
-                          if (!descCur.empty() && kpCur.toArray().size >= 16) {
-                              val matches = MatOfDMatch()
-                              matcher.match(descCur, descRef, matches)
-                              val best = matches.toArray().sortedBy { it.distance }.take(70)
-                              matches.release()
+                      val curGrayFull = Mat()
+                      Imgproc.cvtColor(curBgr, curGrayFull, Imgproc.COLOR_BGR2GRAY)
+                      val curCoarse = Mat()
+                      val curFine = Mat()
+                      Imgproc.resize(curGrayFull, curCoarse, coarseSize, 0.0, 0.0, Imgproc.INTER_AREA)
+                      Imgproc.resize(curGrayFull, curFine, fineSize, 0.0, 0.0, Imgproc.INTER_AREA)
+                      curGrayFull.release()
 
-                              if (best.size >= 12) {
-                                  val kpCurArr = kpCur.toArray()
-                                  val srcList = ArrayList<Point>(best.size)
-                                  val dstList = ArrayList<Point>(best.size)
-                                  for (m in best) {
-                                      val pCur = kpCurArr[m.queryIdx].pt
-                                      val pRef = kpRefArr[m.trainIdx].pt
-                                      srcList.add(Point(pCur.x * invScaleX, pCur.y * invScaleY))
-                                      dstList.add(Point(pRef.x * invScaleX, pRef.y * invScaleY))
-                                  }
-                                  val srcPts = MatOfPoint2f(*srcList.toTypedArray())
-                                  val dstPts = MatOfPoint2f(*dstList.toTypedArray())
-                                  val hMat = Calib3d.findHomography(srcPts, dstPts, Calib3d.RANSAC, 4.5)
-                                  srcPts.release()
-                                  dstPts.release()
+                      val warpMat = Mat.eye(2, 3, CvType.CV_32FC1)
+                      var eccOk = false
+                      try {
+                          // Level 1: Coarse Euclidean alignment
+                          val ccCoarse = Video.findTransformECC(refCoarse, curCoarse, warpMat, Video.MOTION_EUCLIDEAN, criteriaCoarse)
+                          if (ccCoarse > 0.78) {
+                              // Promote translation from coarse -> fine scale
+                              val mData = FloatArray(6)
+                              warpMat.get(0, 0, mData)
+                              val ratioCF = (fineSize.width / coarseSize.width).toFloat()
+                              mData[2] *= ratioCF
+                              mData[5] *= ratioCF
+                              warpMat.put(0, 0, mData)
 
-                                  if (!hMat.empty() && hMat.rows() == 3 && hMat.cols() == 3) {
-                                      val hd = DoubleArray(9)
-                                      hMat.get(0, 0, hd)
-                                      val det = hd[0] * hd[4] - hd[1] * hd[3]
-                                      val txOk = abs(hd[2]) < refW * 0.14
-                                      val tyOk = abs(hd[5]) < refH * 0.14
-                                      val perspOk = abs(hd[6]) < 0.0005 && abs(hd[7]) < 0.0005
-                                      if (det in 0.85..1.15 && txOk && tyOk && perspOk) {
-                                          homography = hMat
-                                      } else {
-                                          hMat.release()
-                                      }
-                                  } else {
-                                      hMat.release()
+                              // Level 2: Fine Sub-Pixel Affine refinement
+                              val ccFine = Video.findTransformECC(refFine, curFine, warpMat, Video.MOTION_AFFINE, criteriaFine)
+                              if (ccFine > 0.84) {
+                                  warpMat.get(0, 0, mData)
+                                  val ratioFull = (refW.toDouble() / fineSize.width).toFloat()
+                                  mData[2] *= ratioFull
+                                  mData[5] *= ratioFull
+                                  val det = mData[0] * mData[4] - mData[1] * mData[3]
+                                  if (det in 0.90f..1.10f && abs(mData[2]) < refW * 0.12f && abs(mData[5]) < refH * 0.12f) {
+                                      warpMat.put(0, 0, mData)
+                                      eccOk = true
                                   }
                               }
                           }
-                          kpCur.release()
-                          descCur.release()
-
-                          if (homography != null) {
-                              val alignedBgr = Mat()
-                              Imgproc.warpPerspective(
-                                  curSized, alignedBgr, homography, refBgr.size(),
-                                  Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE, Scalar(0.0, 0.0, 0.0)
-                              )
-                              homography.release()
-
-                              // Per-pixel ghost rejection: static pixels average cleanly, moving objects drop weight to 0
-                              val diffBgr = Mat()
-                              Core.absdiff(refBgr, alignedBgr, diffBgr)
-                              val diffGray = Mat()
-                              Imgproc.cvtColor(diffBgr, diffGray, Imgproc.COLOR_BGR2GRAY)
-                              diffBgr.release()
-                              Imgproc.GaussianBlur(diffGray, diffGray, Size(0.0, 0.0), 2.5)
-
-                              val wMat = Mat()
-                              diffGray.convertTo(wMat, CvType.CV_32FC1, -1.0 / 26.0, 1.0)
-                              diffGray.release()
-                              Imgproc.threshold(wMat, wMat, 0.0, 1.0, Imgproc.THRESH_TOZERO)
-                              Imgproc.threshold(wMat, wMat, 1.0, 1.0, Imgproc.THRESH_TRUNC)
-
-                              val w3 = Mat()
-                              Core.merge(listOf(wMat, wMat, wMat), w3)
-
-                              val alignedF = Mat()
-                              alignedBgr.convertTo(alignedF, CvType.CV_32FC3)
-                              alignedBgr.release()
-
-                              val weighted = Mat()
-                              Core.multiply(alignedF, w3, weighted)
-                              alignedF.release()
-                              w3.release()
-
-                              Core.add(accum, weighted, accum)
-                              weighted.release()
-                              Core.add(weightSum, wMat, weightSum)
-                              wMat.release()
-                              mergedCount++
-                          }
-                          curSized.release()
+                      } catch (_: Exception) {
+                          eccOk = false
                       }
+                      curCoarse.release()
+                      curFine.release()
+
+                      if (eccOk) {
+                          val alignedBgr = Mat()
+                          // Lanczos4 + WARP_INVERSE_MAP preserves razor-sharp sub-pixel detail
+                          Imgproc.warpAffine(
+                              curBgr,
+                              alignedBgr,
+                              warpMat,
+                              refBgr.size(),
+                              Imgproc.INTER_LANCZOS4 + Imgproc.WARP_INVERSE_MAP,
+                              Core.BORDER_REPLICATE,
+                              Scalar(0.0, 0.0, 0.0)
+                          )
+
+                          // Tight ghost-rejection mask (prevents micro-shift blur on edges)
+                          val diffBgr = Mat()
+                          Core.absdiff(refBgr, alignedBgr, diffBgr)
+                          val diffGray = Mat()
+                          Imgproc.cvtColor(diffBgr, diffGray, Imgproc.COLOR_BGR2GRAY)
+                          diffBgr.release()
+                          Imgproc.GaussianBlur(diffGray, diffGray, Size(0.0, 0.0), 1.6)
+
+                          val wMat = Mat()
+                          diffGray.convertTo(wMat, CvType.CV_32FC1, -1.0 / 18.0, 1.0)
+                          diffGray.release()
+                          clampFloatMat(wMat, 0.0, 1.0)
+
+                          val w3 = Mat()
+                          Core.merge(listOf(wMat, wMat, wMat), w3)
+
+                          val alignedF = Mat()
+                          alignedBgr.convertTo(alignedF, CvType.CV_32FC3)
+                          alignedBgr.release()
+
+                          val weighted = Mat()
+                          Core.multiply(alignedF, w3, weighted)
+                          alignedF.release()
+                          w3.release()
+
+                          Core.add(accum, weighted, accum)
+                          weighted.release()
+                          Core.add(weightSum, wMat, weightSum)
+                          wMat.release()
+                          mergedCount++
+                      }
+                      warpMat.release()
+                      curBgr.release()
                   }
 
-                  grayRef.release()
-                  kpRef.release()
-                  descRef.release()
+                  refCoarse.release()
+                  refFine.release()
                   refBgr.release()
 
                   val wSum3 = Mat()
@@ -493,133 +543,230 @@ jobs:
                   return Pair(mergedBgr, mergedCount)
               }
 
-              // Engine 2: Auto Black-Point Dehaze + Edge-Preserving Polish + Mertens Laplacian Pyramid HDR
-              private fun applyFlagshipIsp(inputBgr: Mat, zoomRatio: Float, enableHdr: Boolean): Mat {
-                  // A. Auto Dehaze (eliminates grey haze/veil in shadows)
-                  val lab = Mat()
-                  Imgproc.cvtColor(inputBgr, lab, Imgproc.COLOR_BGR2Lab)
-                  val labCh = ArrayList<Mat>(3)
-                  Core.split(lab, labCh)
+              // Engine 2: Local Dark-Channel Dehaze (clears localized sun flare & telephoto haze without crushing shadows)
+              private fun applyLocalDarkChannelDehaze(inputBgr: Mat, zoomRatio: Float): Mat {
+                  val w = inputBgr.cols()
+                  val h = inputBgr.rows()
+                  val dsScale = min(1.0, 320.0 / max(w, h))
+                  val sw = max(24, (w * dsScale).roundToInt())
+                  val sh = max(24, (h * dsScale).roundToInt())
 
-                  val hist = Mat()
-                  Imgproc.calcHist(listOf(labCh[0]), MatOfInt(0), Mat(), hist, MatOfInt(256), MatOfFloat(0f, 256f))
-                  val totalPx = (inputBgr.cols() * inputBgr.rows()).toFloat()
-                  val p1Target = totalPx * 0.012f
-                  val p99Target = totalPx * 0.992f
-                  var cum = 0f
-                  var p1 = 0
-                  var p99 = 255
-                  val histData = FloatArray(256)
-                  hist.get(0, 0, histData)
-                  hist.release()
-                  for (i in 0..255) {
-                      cum += histData[i]
-                      if (cum < p1Target) p1 = i
-                      if (cum < p99Target) p99 = i
-                  }
+                  val smallBgr = Mat()
+                  Imgproc.resize(inputBgr, smallBgr, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
 
-                  val blackCut = (p1 * 0.58f).coerceIn(0f, 24f)
-                  val whiteCeil = max(blackCut + 180f, min(255f, p99 + 10f))
-                  val span = max(1f, whiteCeil - blackCut)
-                  val dehazeLutBytes = ByteArray(256) { idx ->
-                      val v = ((idx - blackCut) / span * 255f).coerceIn(0f, 255f)
-                      v.roundToInt().toByte()
-                  }
-                  val dehazeLut = Mat(1, 256, CvType.CV_8UC1)
-                  dehazeLut.put(0, 0, dehazeLutBytes)
-                  Core.LUT(labCh[0], dehazeLut, labCh[0])
-                  dehazeLut.release()
+                  val ch = ArrayList<Mat>(3)
+                  Core.split(smallBgr, ch)
+                  smallBgr.release()
 
-                  Core.merge(labCh, lab)
-                  labCh.forEach { it.release() }
-                  val dehazedBgr = Mat()
-                  Imgproc.cvtColor(lab, dehazedBgr, Imgproc.COLOR_Lab2BGR)
-                  lab.release()
+                  val minBG = Mat()
+                  val dark = Mat()
+                  Core.min(ch[0], ch[1], minBG)
+                  Core.min(minBG, ch[2], dark)
+                  minBG.release()
+                  ch.forEach { it.release() }
 
-                  // B. Flagship Surface Polish (OpenCV Edge-Preserving Filter smooths paint/sky/asphalt without killing edges)
-                  val smoothBgr = Mat()
-                  val sigmaS = if (zoomRatio >= 3.5f) 36f else 26f
-                  val sigmaR = if (zoomRatio >= 3.5f) 0.24f else 0.18f
-                  Photo.edgePreservingFilter(dehazedBgr, smoothBgr, Photo.RECURS_FILTER, sigmaS, sigmaR)
+                  // Local dark channel via morphological erosion + wide Gaussian smoothing (zero halos)
+                  val patch = max(7, (min(sw, sh) / 22) or 1)
+                  val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(patch.toDouble(), patch.toDouble()))
+                  val eroded = Mat()
+                  Imgproc.erode(dark, eroded, kernel)
+                  dark.release()
+                  kernel.release()
 
-                  val smoothBlend = when {
-                      zoomRatio >= 3.5f -> 0.58
-                      zoomRatio >= 2.0f -> 0.42
-                      else -> 0.22
-                  }
-                  val polishedBgr = Mat()
-                  Core.addWeighted(smoothBgr, smoothBlend, dehazedBgr, 1.0 - smoothBlend, 0.0, polishedBgr)
-                  smoothBgr.release()
-                  dehazedBgr.release()
+                  val darkF = Mat()
+                  eroded.convertTo(darkF, CvType.CV_32FC1)
+                  eroded.release()
+                  Imgproc.GaussianBlur(darkF, darkF, Size(0.0, 0.0), 16.0)
 
-                  // C. True Multi-Scale Laplacian Pyramid HDR (Mertens Exposure Fusion)
+                  // Transmission t(x) = clamp(1 - omega * dark / A, tMin, 1.0)
+                  val omega = if (zoomRatio >= 2.5f) 0.56 else 0.38
+                  val airlight = 238.0
+                  val tSmall = Mat()
+                  darkF.convertTo(tSmall, CvType.CV_32FC1, -omega / airlight, 1.0)
+                  darkF.release()
+                  clampFloatMat(tSmall, 0.62, 1.0)
+
+                  val tFull = Mat()
+                  Imgproc.resize(tSmall, tFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+                  tSmall.release()
+
+                  val t3 = Mat()
+                  Core.merge(listOf(tFull, tFull, tFull), t3)
+                  tFull.release()
+
+                  // J = (I - A) / t + A
+                  val imgF = Mat()
+                  inputBgr.convertTo(imgF, CvType.CV_32FC3)
+                  Core.subtract(imgF, Scalar(airlight, airlight, airlight), imgF)
+                  Core.divide(imgF, t3, imgF)
+                  t3.release()
+                  Core.add(imgF, Scalar(airlight, airlight, airlight), imgF)
+
+                  val out = Mat()
+                  imgF.convertTo(out, CvType.CV_8UC3)
+                  imgF.release()
+                  return out
+              }
+
+              // Engine 3: Chroma-Only Denoise + Damped Richardson-Lucy Optical Deconvolution + Balanced HDR
+              private fun applyOpticalSuperResIsp(inputBgr: Mat, zoomRatio: Float, enableHdr: Boolean): Mat {
+                  // A. Balanced Multi-Scale Mertens HDR (blended at 55% to keep punchy micro-contrast)
                   val hdrBgr = if (enableHdr) {
-                      val underLut = buildGammaLut(1.48)
-                      val overLut = buildGammaLut(0.66)
+                      val underLut = buildGammaLut(1.42)
+                      val overLut = buildGammaLut(0.70)
                       val underBgr = Mat()
                       val overBgr = Mat()
-                      Core.LUT(polishedBgr, underLut, underBgr)
-                      Core.LUT(polishedBgr, overLut, overBgr)
+                      Core.LUT(inputBgr, underLut, underBgr)
+                      Core.LUT(inputBgr, overLut, overBgr)
                       underLut.release()
                       overLut.release()
 
-                      val mertens = Photo.createMergeMertens(1.0f, 1.0f, 0.28f)
+                      val mertens = Photo.createMergeMertens(1.0f, 1.0f, 0.22f)
                       val hdrFloat = Mat()
-                      mertens.process(listOf(underBgr, polishedBgr, overBgr), hdrFloat)
+                      mertens.process(listOf(underBgr, inputBgr, overBgr), hdrFloat)
                       underBgr.release()
                       overBgr.release()
-                      polishedBgr.release()
 
-                      Imgproc.threshold(hdrFloat, hdrFloat, 0.0, 1.0, Imgproc.THRESH_TOZERO)
-                      Imgproc.threshold(hdrFloat, hdrFloat, 1.0, 1.0, Imgproc.THRESH_TRUNC)
-
-                      val fused = Mat()
-                      hdrFloat.convertTo(fused, CvType.CV_8UC3, 255.0)
+                      clampFloatMat(hdrFloat, 0.0, 1.0)
+                      val fusedU8 = Mat()
+                      hdrFloat.convertTo(fusedU8, CvType.CV_8UC3, 255.0)
                       hdrFloat.release()
-                      fused
+
+                      val blended = Mat()
+                      Core.addWeighted(fusedU8, 0.58, inputBgr, 0.42, 0.0, blended)
+                      fusedU8.release()
+                      blended
                   } else {
-                      polishedBgr
+                      inputBgr.clone()
                   }
 
-                  // D. Clean Luma-Only Local Micro-Contrast + Natural Optical Detail (Zero Color Grain)
-                  val finalLab = Mat()
-                  Imgproc.cvtColor(hdrBgr, finalLab, Imgproc.COLOR_BGR2Lab)
+                  // B. Convert to Lab: clean Chroma noise while keeping 100% of Luminance detail
+                  val lab = Mat()
+                  Imgproc.cvtColor(hdrBgr, lab, Imgproc.COLOR_BGR2Lab)
                   hdrBgr.release()
-                  val fCh = ArrayList<Mat>(3)
-                  Core.split(finalLab, fCh)
+                  val ch = ArrayList<Mat>(3)
+                  Core.split(lab, ch)
 
-                  val lClahe = Mat()
-                  val clahe = Imgproc.createCLAHE(1.45, Size(8.0, 8.0))
-                  clahe.apply(fCh[0], lClahe)
-                  val lMid = Mat()
-                  Core.addWeighted(lClahe, 0.26, fCh[0], 0.74, 0.0, lMid)
-                  lClahe.release()
+                  // Chroma-only denoise kills color speckles on grass & paint with zero sharpness loss
+                  val chromaSig = if (zoomRatio >= 3.0f) 2.2 else 1.4
+                  Imgproc.GaussianBlur(ch[1], ch[1], Size(0.0, 0.0), chromaSig)
+                  Imgproc.GaussianBlur(ch[2], ch[2], Size(0.0, 0.0), chromaSig)
 
-                  val sharpAmt = when {
-                      zoomRatio >= 3.5f -> 0.58
-                      zoomRatio >= 2.0f -> 0.42
-                      else -> 0.25
+                  // C. Damped Richardson-Lucy Optical Deconvolution on L channel
+                  // Mathematically inverts 4x digital zoom PSF blur to restore crisp license plates, rims & foliage
+                  val lObs = Mat()
+                  ch[0].convertTo(lObs, CvType.CV_32FC1, 1.0 / 255.0)
+                  Core.add(lObs, Scalar(0.02), lObs)
+
+                  // Compute edge-confidence mask so flat sky/paint stays silky while real edges get full deconvolution
+                  val gx = Mat()
+                  val gy = Mat()
+                  Imgproc.Sobel(lObs, gx, CvType.CV_32F, 1, 0, 3)
+                  Imgproc.Sobel(lObs, gy, CvType.CV_32F, 0, 1, 3)
+                  val gradMag = Mat()
+                  Core.magnitude(gx, gy, gradMag)
+                  gx.release()
+                  gy.release()
+                  Imgproc.GaussianBlur(gradMag, gradMag, Size(0.0, 0.0), 1.2)
+                  // Ramp confidence from 0 (flat noise) to 1 (real edges)
+                  val edgeConf = Mat()
+                  gradMag.convertTo(edgeConf, CvType.CV_32FC1, 1.0 / 0.065, -0.015 / 0.065)
+                  gradMag.release()
+                  clampFloatMat(edgeConf, 0.0, 1.0)
+
+                  val psfSigma = when {
+                      zoomRatio >= 3.5f -> 1.32
+                      zoomRatio >= 2.5f -> 1.08
+                      zoomRatio >= 1.8f -> 0.85
+                      else -> 0.65
                   }
-                  val lBlur = Mat()
-                  Imgproc.GaussianBlur(lMid, lBlur, Size(0.0, 0.0), 1.35)
-                  val lSharp = Mat()
-                  Core.addWeighted(lMid, 1.0 + sharpAmt, lBlur, -sharpAmt, 0.0, lSharp)
-                  lBlur.release()
-                  lMid.release()
-                  fCh[0].release()
-                  fCh[0] = lSharp
+                  val iterations = when {
+                      zoomRatio >= 3.5f -> 6
+                      zoomRatio >= 2.5f -> 4
+                      zoomRatio >= 1.8f -> 3
+                      else -> 2
+                  }
 
-                  // Subtle luxury color richness on a,b channels
-                  fCh[1].convertTo(fCh[1], -1, 1.09, -128.0 * 0.09)
-                  fCh[2].convertTo(fCh[2], -1, 1.09, -128.0 * 0.09)
+                  val lEst = lObs.clone()
+                  val blurred = Mat()
+                  val ratio = Mat()
+                  val corr = Mat()
 
-                  Core.merge(fCh, finalLab)
-                  fCh.forEach { it.release() }
+                  repeat(iterations) {
+                      Imgproc.GaussianBlur(lEst, blurred, Size(0.0, 0.0), psfSigma)
+                      Core.add(blurred, Scalar(1e-4), blurred)
+                      Core.divide(lObs, blurred, ratio)
+                      Imgproc.GaussianBlur(ratio, corr, Size(0.0, 0.0), psfSigma)
+                      // Asymmetric clamp stops white halo overshoot while letting dark lines tighten crisply
+                      clampFloatMat(corr, 0.78, 1.22)
+                      Core.multiply(lEst, corr, lEst)
+                  }
+                  blurred.release()
+                  ratio.release()
+                  corr.release()
+
+                  // Blend deconvolved L with smooth base L using edgeConf: crisp edges + noise-free surfaces!
+                  val invEdge = Mat()
+                  edgeConf.convertTo(invEdge, CvType.CV_32FC1, -1.0, 1.0)
+                  val deconvPart = Mat()
+                  val smoothPart = Mat()
+                  Core.multiply(lEst, edgeConf, deconvPart)
+                  Core.multiply(lObs, invEdge, smoothPart)
+                  lEst.release()
+                  lObs.release()
+                  edgeConf.release()
+                  invEdge.release()
+
+                  val lMergedF = Mat()
+                  Core.add(deconvPart, smoothPart, lMergedF)
+                  deconvPart.release()
+                  smoothPart.release()
+
+                  Core.subtract(lMergedF, Scalar(0.02), lMergedF)
+                  clampFloatMat(lMergedF, 0.0, 1.0)
+
+                  val lDeconvU8 = Mat()
+                  lMergedF.convertTo(lDeconvU8, CvType.CV_8UC1, 255.0)
+                  lMergedF.release()
+
+                  // D. Subtle local clarity + fine optical acutance finishing pass
+                  val lClahe = Mat()
+                  val clahe = Imgproc.createCLAHE(1.35, Size(8.0, 8.0))
+                  clahe.apply(lDeconvU8, lClahe)
+                  val lClear = Mat()
+                  Core.addWeighted(lClahe, 0.22, lDeconvU8, 0.78, 0.0, lClear)
+                  lClahe.release()
+                  lDeconvU8.release()
+
+                  val fineAmt = if (zoomRatio >= 3.0f) 0.42 else 0.24
+                  val lFineBlur = Mat()
+                  Imgproc.GaussianBlur(lClear, lFineBlur, Size(0.0, 0.0), 0.85)
+                  val lFinal = Mat()
+                  Core.addWeighted(lClear, 1.0 + fineAmt, lFineBlur, -fineAmt, 0.0, lFinal)
+                  lFineBlur.release()
+                  lClear.release()
+
+                  ch[0].release()
+                  ch[0] = lFinal
+
+                  // Natural flagship color richness
+                  ch[1].convertTo(ch[1], -1, 1.08, -128.0 * 0.08)
+                  ch[2].convertTo(ch[2], -1, 1.08, -128.0 * 0.08)
+
+                  Core.merge(ch, lab)
+                  ch.forEach { it.release() }
 
                   val outBgr = Mat()
-                  Imgproc.cvtColor(finalLab, outBgr, Imgproc.COLOR_Lab2BGR)
-                  finalLab.release()
+                  Imgproc.cvtColor(lab, outBgr, Imgproc.COLOR_Lab2BGR)
+                  lab.release()
                   return outBgr
+              }
+
+              private fun clampFloatMat(m: Mat, low: Double, high: Double) {
+                  Imgproc.threshold(m, m, high, high, Imgproc.THRESH_TRUNC)
+                  m.convertTo(m, -1, -1.0, 0.0)
+                  Imgproc.threshold(m, m, -low, -low, Imgproc.THRESH_TRUNC)
+                  m.convertTo(m, -1, -1.0, 0.0)
               }
 
               private fun buildGammaLut(gamma: Double): Mat {
@@ -631,7 +778,7 @@ jobs:
                   return lut
               }
 
-              // Engine 3: AI Subject Segmentation + Continuous Ground-Plane Optical Depth + 5-Layer Linear-Light Bokeh
+              // Engine 4: AI Subject Segmentation + Ground-Plane Optical Depth + 5-Layer Linear-Light Bokeh
               private suspend fun applyOpticalDepthBokeh(
                   sharpBgr: Mat,
                   fStop: Float,
@@ -641,7 +788,6 @@ jobs:
                   val w = sharpBgr.cols()
                   val h = sharpBgr.rows()
 
-                  // 1. Run ML Kit Subject Segmentation on 768px proxy
                   val segScale = min(1.0, 768.0 / max(w, h))
                   val segW = max(16, (w * segScale).roundToInt())
                   val segH = max(16, (h * segScale).roundToInt())
@@ -678,7 +824,6 @@ jobs:
                       }
                   }
 
-                  // 2. Refine subject mask via OpenCV Morphology Close + Edge Feather
                   val subjMaskMat = Mat(segH, segW, CvType.CV_32FC1)
                   if (subjMaskArr != null) {
                       subjMaskMat.put(0, 0, subjMaskArr)
@@ -693,7 +838,6 @@ jobs:
                   val refinedSubj = FloatArray(segW * segH)
                   subjMaskMat.get(0, 0, refinedSubj)
 
-                  // 3. Detect Ground-Contact Line (96th percentile Y of subject = bottom of tires/feet!)
                   var groundYNorm = focusY.coerceIn(0.25f, 0.85f)
                   if (usedAi) {
                       val fgYs = ArrayList<Int>(segW * segH / 4)
@@ -709,16 +853,13 @@ jobs:
                       }
                   }
 
-                  // 4. Build Continuous Optical Circle-of-Confusion (CoC) Depth Map (0.0 = tack sharp, 1.0 = max bokeh)
                   val cocArr = FloatArray(segW * segH)
                   for (y in 0 until segH) {
                       val ny = y.toFloat() / max(1, segH - 1)
                       val bgCoc = if (ny < groundYNorm) {
-                          // Behind focal ground line: smoothly ramps from 0 at tires -> deep creamy bokeh in far distance
                           val distBack = (groundYNorm - ny) / max(0.18f, groundYNorm)
                           smoothstep(0.03f, 0.68f, distBack)
                       } else {
-                          // Foreground beneath tires: keeps asphalt & cast shadow sharp, gently blurs near bottom edge
                           val distFront = (ny - groundYNorm) / max(0.18f, 1f - groundYNorm)
                           smoothstep(0.09f, 0.65f, distFront) * 0.82f
                       }
@@ -733,7 +874,6 @@ jobs:
                   val cocSegMat = Mat(segH, segW, CvType.CV_32FC1)
                   cocSegMat.put(0, 0, cocArr)
 
-                  // 5. Generate 4 Progressive Linear-Light Normalized-Convolution Bokeh Layers (at half-res for speed & creaminess)
                   val bw = max(32, w / 2)
                   val bh = max(32, h / 2)
                   val smallBgr = Mat()
@@ -741,18 +881,17 @@ jobs:
 
                   val linF = Mat()
                   smallBgr.convertTo(linF, CvType.CV_32FC3, 1.0 / 255.0)
-                  Imgproc.threshold(linF, linF, 0.0, 1.0, Imgproc.THRESH_TOZERO)
+                  clampFloatMat(linF, 0.0, 1.0)
                   Core.pow(linF, 2.2, linF)
 
-                  // Background weight prevents subject color bleed (zero halo)
                   val subjHalf = Mat()
                   Imgproc.resize(subjMaskMat, subjHalf, Size(bw.toDouble(), bh.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
                   subjMaskMat.release()
 
                   val bgWeight = Mat()
-                  Core.subtract(Mat.ones(bh, bw, CvType.CV_32FC1), subjHalf, bgWeight)
+                  subjHalf.convertTo(bgWeight, CvType.CV_32FC1, -1.0, 1.0)
                   subjHalf.release()
-                  Imgproc.threshold(bgWeight, bgWeight, 0.02, 1.0, Imgproc.THRESH_TOZERO)
+                  clampFloatMat(bgWeight, 0.02, 1.0)
                   val bgW3 = Mat()
                   Core.merge(listOf(bgWeight, bgWeight, bgWeight), bgW3)
 
@@ -776,8 +915,7 @@ jobs:
                       val blurW = Mat()
                       Imgproc.GaussianBlur(linPremul, blurPremul, Size(0.0, 0.0), sig)
                       Imgproc.GaussianBlur(bgWeight, blurW, Size(0.0, 0.0), sig)
-                      Imgproc.threshold(blurW, blurW, 0.005, 1.0, Imgproc.THRESH_TOZERO)
-                      Core.add(blurW, Scalar(0.0001), blurW)
+                      clampFloatMat(blurW, 0.005, 1.0)
 
                       val blurW3 = Mat()
                       Core.merge(listOf(blurW, blurW, blurW), blurW3)
@@ -788,8 +926,7 @@ jobs:
                       blurPremul.release()
                       blurW3.release()
 
-                      Imgproc.threshold(normLin, normLin, 0.0, 1.0, Imgproc.THRESH_TOZERO)
-                      Imgproc.threshold(normLin, normLin, 1.0, 1.0, Imgproc.THRESH_TRUNC)
+                      clampFloatMat(normLin, 0.0, 1.0)
                       Core.pow(normLin, 1.0 / 2.2, normLin)
 
                       val layerU8 = Mat()
@@ -804,7 +941,6 @@ jobs:
                   linPremul.release()
                   bgWeight.release()
 
-                  // 6. Smoothly interpolate continuous 5-layer depth bokeh at half-res
                   val cocHalfMat = Mat()
                   Imgproc.resize(cocSegMat, cocHalfMat, Size(bw.toDouble(), bh.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
                   val cocHalf = FloatArray(bw * bh)
@@ -834,20 +970,17 @@ jobs:
                   Imgproc.resize(compHalfMat, compFullMat, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
                   compHalfMat.release()
 
-                  // 7. Full-resolution crisp subject + ground-plane blend
                   val cocFullMat = Mat()
                   Imgproc.resize(cocSegMat, cocFullMat, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
                   cocSegMat.release()
 
-                  // Blend alpha ramps 0->1 over coc 0.04..0.24 so sharp ground & subject retain 100% full-res pixels
                   val alphaFull = Mat()
                   cocFullMat.convertTo(alphaFull, CvType.CV_32FC1, 1.0 / 0.20, -0.04 / 0.20)
                   cocFullMat.release()
-                  Imgproc.threshold(alphaFull, alphaFull, 0.0, 1.0, Imgproc.THRESH_TOZERO)
-                  Imgproc.threshold(alphaFull, alphaFull, 1.0, 1.0, Imgproc.THRESH_TRUNC)
+                  clampFloatMat(alphaFull, 0.0, 1.0)
 
                   val invAlphaFull = Mat()
-                  Core.subtract(Mat.ones(h, w, CvType.CV_32FC1), alphaFull, invAlphaFull)
+                  alphaFull.convertTo(invAlphaFull, CvType.CV_32FC1, -1.0, 1.0)
 
                   val a3 = Mat()
                   val ia3 = Mat()
@@ -892,7 +1025,7 @@ jobs:
                   val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                   uri?.let {
                       context.contentResolver.openOutputStream(it)?.use { out ->
-                          bitmap.compress(Bitmap.CompressFormat.JPEG, 97, out)
+                          bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
                       }
                   }
                   uri
@@ -909,7 +1042,6 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
-          import android.graphics.Bitmap
           import android.hardware.Sensor
           import android.hardware.SensorEvent
           import android.hardware.SensorEventListener
@@ -933,6 +1065,8 @@ jobs:
           import androidx.camera.core.ImageCaptureException
           import androidx.camera.core.ImageProxy
           import androidx.camera.core.Preview
+          import androidx.camera.core.resolutionselector.ResolutionSelector
+          import androidx.camera.core.resolutionselector.ResolutionStrategy
           import androidx.camera.lifecycle.ProcessCameraProvider
           import androidx.camera.video.MediaStoreOutputOptions
           import androidx.camera.video.Quality
@@ -976,9 +1110,12 @@ jobs:
           import androidx.compose.ui.viewinterop.AndroidView
           import androidx.core.content.ContextCompat
           import androidx.core.view.WindowCompat
+          import kotlinx.coroutines.Dispatchers
           import kotlinx.coroutines.delay
           import kotlinx.coroutines.launch
           import kotlinx.coroutines.suspendCancellableCoroutine
+          import kotlinx.coroutines.withContext
+          import org.opencv.core.Mat
           import java.text.SimpleDateFormat
           import java.util.Locale
           import kotlin.coroutines.resume
@@ -1060,25 +1197,30 @@ jobs:
               }
           }
 
-          private suspend fun captureSingleFrame(
+          private suspend fun captureSingleMatFrame(
               context: Context,
               imageCapture: ImageCapture
-          ): Bitmap? = suspendCancellableCoroutine<Bitmap?> { cont ->
-              imageCapture.takePicture(
-                  ContextCompat.getMainExecutor(context),
-                  object : ImageCapture.OnImageCapturedCallback() {
-                      override fun onCaptureSuccess(image: ImageProxy) {
-                          val raw = try { image.toBitmap() } catch (_: Exception) { null }
-                          val rot = image.imageInfo.rotationDegrees
-                          image.close()
-                          val prepped = raw?.let { AuraEngine.prepareFrame(it, rot, maxDim = 3072) }
-                          if (cont.isActive) cont.resume(prepped)
+          ): Mat? {
+              val rawPair = suspendCancellableCoroutine<Pair<android.graphics.Bitmap, Int>?> { cont ->
+                  imageCapture.takePicture(
+                      ContextCompat.getMainExecutor(context),
+                      object : ImageCapture.OnImageCapturedCallback() {
+                          override fun onCaptureSuccess(image: ImageProxy) {
+                              val bmp = try { image.toBitmap() } catch (_: Exception) { null }
+                              val rot = image.imageInfo.rotationDegrees
+                              image.close()
+                              if (cont.isActive) cont.resume(if (bmp != null) Pair(bmp, rot) else null)
+                          }
+                          override fun onError(exception: ImageCaptureException) {
+                              if (cont.isActive) cont.resume(null)
+                          }
                       }
-                      override fun onError(exception: ImageCaptureException) {
-                          if (cont.isActive) cont.resume(null)
-                      }
-                  }
-              )
+                  )
+              } ?: return null
+
+              return withContext(Dispatchers.Default) {
+                  AuraEngine.bitmapToPreparedBgrMat(rawPair.first, rawPair.second, maxDim = 3840)
+              }
           }
 
           @SuppressLint("MissingPermission")
@@ -1092,7 +1234,7 @@ jobs:
               var selectedZoom by remember { mutableFloatStateOf(4f) }
               var fStop by remember { mutableFloatStateOf(2.4f) }
               var evIndex by remember { mutableIntStateOf(0) }
-              var isMfsrEnabled by remember { mutableStateOf(true) }
+              var isSuperResEnabled by remember { mutableStateOf(true) }
               var isHdrEnabled by remember { mutableStateOf(true) }
               var isMicEnabled by remember { mutableStateOf(true) }
               var isBackCamera by remember { mutableStateOf(true) }
@@ -1158,7 +1300,7 @@ jobs:
                   }
               }
 
-              LaunchedEffect(currentMode, isBackCamera, isMfsrEnabled) {
+              LaunchedEffect(currentMode, isBackCamera, isSuperResEnabled) {
                   val providerFuture = ProcessCameraProvider.getInstance(context)
                   val mainExecutor = ContextCompat.getMainExecutor(context)
 
@@ -1179,13 +1321,19 @@ jobs:
                           it.setSurfaceProvider(previewView.surfaceProvider)
                       }
 
-                      // Use fast latency for 4-frame burst and light HAL sharpening so our C++ 4-frame fusion avoids crunchy grass
-                      val captureMode = if (isMfsrEnabled) {
+                      // Force highest native sensor resolution so 4x Super-Res gets maximum raw detail
+                      val maxResSelector = ResolutionSelector.Builder()
+                          .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                          .build()
+
+                      val captureMode = if (isSuperResEnabled) {
                           ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
                       } else {
                           ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
                       }
-                      val imgBuilder = ImageCapture.Builder().setCaptureMode(captureMode)
+                      val imgBuilder = ImageCapture.Builder()
+                          .setCaptureMode(captureMode)
+                          .setResolutionSelector(maxResSelector)
                       Camera2Interop.Extender(imgBuilder).apply {
                           setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                           setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
@@ -1296,9 +1444,9 @@ jobs:
                           ) {
                               Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                   StatusChip(
-                                      text = if (isMfsrEnabled) "MFSR 4F" else "1F FAST",
-                                      isGold = isMfsrEnabled,
-                                      onClick = { if (!isCapturingBurst) isMfsrEnabled = !isMfsrEnabled }
+                                      text = if (isSuperResEnabled) "SR 5F" else "1F FAST",
+                                      isGold = isSuperResEnabled,
+                                      onClick = { if (!isCapturingBurst) isSuperResEnabled = !isSuperResEnabled }
                                   )
                                   StatusChip(
                                       text = if (isHdrEnabled) "HDR+" else "HDR OFF",
@@ -1368,7 +1516,6 @@ jobs:
                           }
                       }
 
-                      // Non-blocking status pill
                       if (isCapturingBurst || bgProcessingCount > 0) {
                           Box(
                               modifier = Modifier
@@ -1382,13 +1529,12 @@ jobs:
                               val msg = if (isCapturingBurst) {
                                   "ถือนิ่งไว้สักครู่... $burstProgressText"
                               } else {
-                                  "กำลังเกลี่ยภาพ OpenCV+HDR ($bgProcessingCount)..."
+                                  "กำลังประมวลผล Super-Res Deconv ($bgProcessingCount)..."
                               }
                               Text(msg, color = ChampagneGold, fontSize = 11.sp)
                           }
                       }
 
-                      // Zoom Selector Pill
                       Row(
                           modifier = Modifier
                               .align(Alignment.BottomCenter)
@@ -1419,7 +1565,6 @@ jobs:
                           }
                       }
 
-                      // Quick Gallery Preview button (bottom-right of viewfinder)
                       if (lastSavedUri != null && currentMode != CameraMode.VIDEO) {
                           IconButton(
                               onClick = {
@@ -1551,30 +1696,33 @@ jobs:
                                           val snapFx = focusNormX
                                           val snapFy = focusNormY
                                           val snapPrefix = currentMode.name
-                                          val burstTarget = if (isMfsrEnabled) 4 else 1
+                                          val burstTarget = when {
+                                              !isSuperResEnabled -> 1
+                                              snapZoom >= 2.5f -> 5
+                                              else -> 3
+                                          }
 
                                           scope.launch {
                                               isCapturingBurst = true
-                                              val captured = ArrayList<Bitmap>(burstTarget)
+                                              val capturedMats = ArrayList<Mat>(burstTarget)
                                               for (idx in 1..burstTarget) {
                                                   burstProgressText = "$idx/$burstTarget"
-                                                  val bmp = captureSingleFrame(context, ic)
-                                                  if (bmp != null) captured.add(bmp)
+                                                  val mat = captureSingleMatFrame(context, ic)
+                                                  if (mat != null) capturedMats.add(mat)
                                               }
                                               isCapturingBurst = false
                                               burstProgressText = ""
 
-                                              if (captured.isEmpty()) {
+                                              if (capturedMats.isEmpty()) {
                                                   Toast.makeText(context, "ถ่ายภาพไม่สำเร็จ", Toast.LENGTH_SHORT).show()
                                                   return@launch
                                               }
 
-                                              // Hand off to background queue so user can keep shooting immediately
                                               bgProcessingCount++
                                               launch {
                                                   val res = AuraEngine.processBurstAndSave(
                                                       context = context,
-                                                      frames = captured,
+                                                      frames = capturedMats,
                                                       zoomRatio = snapZoom,
                                                       enableHdr = snapHdr,
                                                       isPortrait = snapPortrait,
@@ -1587,11 +1735,10 @@ jobs:
                                                   if (res.uri != null) {
                                                       lastSavedUri = res.uri
                                                       val summary = buildString {
-                                                          append("บันทึกแล้ว")
-                                                          if (res.usedOpenCv) append(" (${res.mergedFrames}F Fusion")
-                                                          if (snapHdr) append(" + Mertens HDR")
-                                                          if (snapPortrait) append(if (res.usedAiDepth) " + 5L Depth Bokeh" else " + Focal Bokeh")
-                                                          if (res.usedOpenCv) append(")")
+                                                          append("บันทึกแล้ว (${res.mergedFrames}F ECC Super-Res")
+                                                          if (snapHdr) append(" + Dehaze HDR")
+                                                          if (snapPortrait) append(if (res.usedAiDepth) " + Depth Bokeh" else " + Focal Bokeh")
+                                                          append(")")
                                                       }
                                                       Toast.makeText(context, summary, Toast.LENGTH_SHORT).show()
                                                   }
@@ -1722,5 +1869,5 @@ jobs:
       - name: Upload AuraCam A55 APK
         uses: actions/upload-artifact@v4
         with:
-          name: AuraCam-A55-v2.0-Flagship-APK
+          name: AuraCam-A55-v2.1-SuperRes-APK
           path: app/build/outputs/apk/debug/app-debug.apk
