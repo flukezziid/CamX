@@ -26,7 +26,7 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Generate AuraCam A55 Project
+      - name: Generate AuraCam A55 v1.2 Project
         run: |
           mkdir -p app/src/main/java/com/auracam/a55
           mkdir -p app/src/main/res/values
@@ -78,8 +78,8 @@ jobs:
                   applicationId = "com.auracam.a55"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0-Luxury"
+                  versionCode = 3
+                  versionName = "1.2-HDR4x"
               }
 
               buildTypes {
@@ -127,8 +127,10 @@ jobs:
               implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
               implementation("androidx.camera:camera-video:$cameraxVersion")
               implementation("androidx.camera:camera-view:$cameraxVersion")
+              implementation("androidx.camera:camera-extensions:$cameraxVersion")
 
-              implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta5")
+              implementation("com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1")
+              implementation("com.google.android.gms:play-services-base:18.5.0")
               implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
           }
           EOF
@@ -146,6 +148,9 @@ jobs:
                   android:label="AuraCam A55"
                   android:supportsRtl="true"
                   android:theme="@android:style/Theme.Material.NoActionBar">
+                  <meta-data
+                      android:name="com.google.mlkit.vision.DEPENDENCIES"
+                      android:value="subject_segment" />
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
@@ -169,16 +174,19 @@ jobs:
           import android.graphics.Matrix
           import android.net.Uri
           import android.provider.MediaStore
+          import com.google.android.gms.common.moduleinstall.ModuleInstall
+          import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
           import com.google.mlkit.vision.common.InputImage
-          import com.google.mlkit.vision.segmentation.Segmentation
-          import com.google.mlkit.vision.segmentation.SegmentationMask
-          import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+          import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+          import com.google.mlkit.vision.segmentation.subject.SubjectSegmentationResult
+          import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
           import kotlinx.coroutines.Dispatchers
           import kotlinx.coroutines.suspendCancellableCoroutine
           import kotlinx.coroutines.withContext
           import java.text.SimpleDateFormat
           import java.util.Locale
           import kotlin.coroutines.resume
+          import kotlin.math.abs
           import kotlin.math.max
           import kotlin.math.min
           import kotlin.math.roundToInt
@@ -186,10 +194,21 @@ jobs:
           object ImageProcessor {
 
               private val segmenter by lazy {
-                  val options = SelfieSegmenterOptions.Builder()
-                      .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
+                  val options = SubjectSegmenterOptions.Builder()
+                      .enableForegroundConfidenceMask()
                       .build()
-                  Segmentation.getClient(options)
+                  SubjectSegmentation.getClient(options)
+              }
+
+              fun ensureModelReady(context: Context) {
+                  try {
+                      val client = ModuleInstall.getClient(context)
+                      val request = ModuleInstallRequest.newBuilder()
+                          .addApi(segmenter)
+                          .build()
+                      client.installModules(request)
+                  } catch (_: Exception) {
+                  }
               }
 
               fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap {
@@ -198,63 +217,242 @@ jobs:
                   return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
               }
 
-              suspend fun enhanceZoomDetail(source: Bitmap, zoomRatio: Float): Bitmap = withContext(Dispatchers.Default) {
-                  if (zoomRatio < 2.5f) return@withContext source
+              // Pro HDR+ Local Tone Mapping + Dual-Band Luma Super-Detail for crisp 4x telephoto output
+              suspend fun enhanceZoomAndHdr(
+                  source: Bitmap,
+                  zoomRatio: Float,
+                  enableHdr: Boolean
+              ): Bitmap = withContext(Dispatchers.Default) {
+                  if (!enableHdr && zoomRatio < 1.8f) return@withContext source
+
                   val w = source.width
                   val h = source.height
-                  val srcPixels = IntArray(w * h)
-                  val dstPixels = IntArray(w * h)
-                  source.getPixels(srcPixels, 0, w, 0, 0, w, h)
+                  val pixels = IntArray(w * h)
+                  source.getPixels(pixels, 0, w, 0, 0, w, h)
 
-                  val strength = if (zoomRatio >= 3.8f) 0.55f else 0.35f
-                  for (y in 1 until h - 1) {
+                  // 1. Extract 8-bit luminance plane (12MB at 12MP) for color-artifact-free sharpening & HDR
+                  val luma = ByteArray(w * h)
+                  for (i in pixels.indices) {
+                      val c = pixels[i]
+                      val r = (c shr 16) and 0xFF
+                      val g = (c shr 8) and 0xFF
+                      val b = c and 0xFF
+                      luma[i] = ((77 * r + 150 * g + 29 * b) shr 8).toByte()
+                  }
+
+                  // 2. Multi-scale illumination & clarity maps (downscaled for speed + wide optical radius)
+                  val lowW = max(2, w / 8)
+                  val lowH = max(2, h / 8)
+                  val midW = max(2, w / 4)
+                  val midH = max(2, h / 4)
+
+                  var illumLow: FloatArray? = null
+                  var illumMid: FloatArray? = null
+                  if (enableHdr) {
+                      val rawLow = downsampleLuma(luma, w, h, lowW, lowH)
+                      illumLow = boxBlurFloatMask(rawLow, lowW, lowH, radius = max(4, min(lowW, lowH) / 14), passes = 2)
+                      val rawMid = downsampleLuma(luma, w, h, midW, midH)
+                      illumMid = boxBlurFloatMask(rawMid, midW, midH, radius = max(2, min(midW, midH) / 28), passes = 2)
+                  }
+
+                  // 3. Zoom-adaptive sharpness & clarity tuning
+                  val fineGain = when {
+                      zoomRatio >= 3.5f -> 1.50f
+                      zoomRatio >= 2.5f -> 1.10f
+                      zoomRatio >= 1.8f -> 0.72f
+                      else -> 0.35f
+                  }
+                  val structGain = when {
+                      zoomRatio >= 3.5f -> 0.70f
+                      zoomRatio >= 2.5f -> 0.48f
+                      zoomRatio >= 1.8f -> 0.28f
+                      else -> 0.14f
+                  }
+                  val clarityGain = when {
+                      zoomRatio >= 3.5f -> 0.44f
+                      zoomRatio >= 2.5f -> 0.36f
+                      else -> 0.28f
+                  }
+                  val noiseGate = if (zoomRatio >= 3.5f) 4.8f else 3.8f
+
+                  val maxX = max(1, w - 1).toFloat()
+                  val maxY = max(1, h - 1).toFloat()
+                  val w2 = w * 2
+
+                  for (y in 0 until h) {
                       val row = y * w
-                      for (x in 1 until w - 1) {
-                          val idx = row + x
-                          val c = srcPixels[idx]
-                          val up = srcPixels[idx - w]
-                          val down = srcPixels[idx + w]
-                          val left = srcPixels[idx - 1]
-                          val right = srcPixels[idx + 1]
+                      val ny = y / maxY
+                      val inside3 = y in 1 until h - 1
+                      val inside5 = y in 2 until h - 2
 
-                          val r = clamp(((Color.red(c) * (1f + 4f * strength)) -
-                              strength * (Color.red(up) + Color.red(down) + Color.red(left) + Color.red(right))).roundToInt())
-                          val g = clamp(((Color.green(c) * (1f + 4f * strength)) -
-                              strength * (Color.green(up) + Color.green(down) + Color.green(left) + Color.green(right))).roundToInt())
-                          val b = clamp(((Color.blue(c) * (1f + 4f * strength)) -
-                              strength * (Color.blue(up) + Color.blue(down) + Color.blue(left) + Color.blue(right))).roundToInt())
-                          dstPixels[idx] = Color.argb(255, r, g, b)
+                      for (x in 0 until w) {
+                          val idx = row + x
+                          val cY = luma[idx].toInt() and 0xFF
+
+                          // Dual-band luma sharpening with noise gate & asymmetric halo clamping
+                          var detailDelta = 0f
+                          if (inside3 && x in 1 until w - 1) {
+                              val u = luma[idx - w].toInt() and 0xFF
+                              val d = luma[idx + w].toInt() and 0xFF
+                              val l = luma[idx - 1].toInt() and 0xFF
+                              val r = luma[idx + 1].toInt() and 0xFF
+                              val ul = luma[idx - w - 1].toInt() and 0xFF
+                              val ur = luma[idx - w + 1].toInt() and 0xFF
+                              val dl = luma[idx + w - 1].toInt() and 0xFF
+                              val dr = luma[idx + w + 1].toInt() and 0xFF
+
+                              val blur3 = (cY * 4 + (u + d + l + r) * 2 + ul + ur + dl + dr) * 0.0625f
+                              val fine = cY - blur3
+
+                              val fineBoost = if (abs(fine) < noiseGate) {
+                                  -fine * 0.35f
+                              } else {
+                                  (fine * fineGain).coerceIn(-34f, 28f)
+                              }
+
+                              var structBoost = 0f
+                              if (inside5 && x in 2 until w - 2) {
+                                  val blur5 = ((luma[idx - w2].toInt() and 0xFF) +
+                                      (luma[idx + w2].toInt() and 0xFF) +
+                                      (luma[idx - 2].toInt() and 0xFF) +
+                                      (luma[idx + 2].toInt() and 0xFF) +
+                                      (luma[idx - w2 - 2].toInt() and 0xFF) +
+                                      (luma[idx - w2 + 2].toInt() and 0xFF) +
+                                      (luma[idx + w2 - 2].toInt() and 0xFF) +
+                                      (luma[idx + w2 + 2].toInt() and 0xFF)) * 0.125f
+                                  val struct = blur3 - blur5
+                                  if (abs(struct) >= noiseGate * 0.6f) {
+                                      structBoost = (struct * structGain).coerceIn(-22f, 20f)
+                                  }
+                              }
+                              detailDelta = fineBoost + structBoost
+                          }
+
+                          // Local HDR Tone Mapping (Shadow Recovery + Highlight Roll-off + Clarity + Filmic S-Curve)
+                          var targetY = cY.toFloat()
+                          if (enableHdr && illumLow != null && illumMid != null) {
+                              val nx = x / maxX
+                              val localAvg = sampleMaskBilinear(illumLow, lowW, lowH, nx, ny) / 255f
+                              val midAvg = sampleMaskBilinear(illumMid, midW, midH, nx, ny)
+                              val yNorm = cY / 255f
+
+                              val shadowStrength = ((0.46f - localAvg) / 0.46f).coerceIn(0f, 1f)
+                              val shadowLift = shadowStrength * (1f - yNorm) * yNorm * 1.25f
+
+                              val hlStrength = ((localAvg - 0.56f) / 0.44f).coerceIn(0f, 1f)
+                              val hlPull = hlStrength * yNorm * (1f - yNorm * 0.30f) * 0.42f
+
+                              val hdrY = (yNorm + shadowLift - hlPull).coerceIn(0f, 1f) * 255f
+                              val clarity = ((cY - midAvg) * clarityGain).coerceIn(-34f, 34f)
+                              targetY = (hdrY + clarity + detailDelta).coerceIn(0f, 255f)
+
+                              val t = targetY / 255f
+                              val sCurve = t + 0.09f * (t * (1f - t) * (2f * t - 1f))
+                              targetY = sCurve.coerceIn(0f, 1f) * 255f
+                          } else {
+                              targetY = (cY + detailDelta).coerceIn(0f, 255f)
+                          }
+
+                          // Reconstruct RGB with hybrid luma-ratio blending + smart vibrance
+                          val c = pixels[idx]
+                          val r0 = (c shr 16) and 0xFF
+                          val g0 = (c shr 8) and 0xFF
+                          val b0 = c and 0xFF
+
+                          val ratio = if (cY > 3) (targetY / cY.toFloat()).coerceIn(0.45f, 2.15f) else 1f
+                          val dY = targetY - cY
+
+                          var rr = r0 * ratio * 0.62f + (r0 + dY) * 0.38f
+                          var gg = g0 * ratio * 0.62f + (g0 + dY) * 0.38f
+                          var bb = b0 * ratio * 0.62f + (b0 + dY) * 0.38f
+
+                          if (enableHdr) {
+                              val maxC = max(rr, max(gg, bb))
+                              val minC = min(rr, min(gg, bb))
+                              val sat = if (maxC > 1f) (maxC - minC) / maxC else 0f
+                              val vibGain = 1f + (1f - sat) * 0.16f
+                              val avgC = (rr + gg + bb) * 0.33333334f
+                              rr = avgC + (rr - avgC) * vibGain
+                              gg = avgC + (gg - avgC) * vibGain
+                              bb = avgC + (bb - avgC) * vibGain
+                          }
+
+                          pixels[idx] = Color.argb(255, clamp(rr.roundToInt()), clamp(gg.roundToInt()), clamp(bb.roundToInt()))
                       }
                   }
-                  Bitmap.createBitmap(dstPixels, w, h, Bitmap.Config.ARGB_8888)
+
+                  Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
               }
 
-              suspend fun applyPortraitBokeh(source: Bitmap, fStop: Float): Bitmap = withContext(Dispatchers.Default) {
-                  val maskResult: SegmentationMask = suspendCancellableCoroutine<SegmentationMask?> { cont ->
-                      val input = InputImage.fromBitmap(source, 0)
+              private fun downsampleLuma(luma: ByteArray, srcW: Int, srcH: Int, dstW: Int, dstH: Int): FloatArray {
+                  val out = FloatArray(dstW * dstH)
+                  val scaleX = srcW.toFloat() / dstW
+                  val scaleY = srcH.toFloat() / dstH
+                  for (y in 0 until dstH) {
+                      val sy = (y * scaleY).toInt().coerceIn(0, srcH - 1)
+                      val sRow = sy * srcW
+                      val dRow = y * dstW
+                      for (x in 0 until dstW) {
+                          val sx = (x * scaleX).toInt().coerceIn(0, srcW - 1)
+                          out[dRow + x] = (luma[sRow + sx].toInt() and 0xFF).toFloat()
+                      }
+                  }
+                  return out
+              }
+
+              // Returns Pair(ProcessedBitmap, usedAiSubjectMask)
+              suspend fun applyPortraitBokeh(
+                  source: Bitmap,
+                  fStop: Float,
+                  focusX: Float,
+                  focusY: Float
+              ): Pair<Bitmap, Boolean> = withContext(Dispatchers.Default) {
+                  val w = source.width
+                  val h = source.height
+
+                  val segScale = max(1, max(w, h) / 768)
+                  val segW = max(1, w / segScale)
+                  val segH = max(1, h / segScale)
+                  val segBmp = Bitmap.createScaledBitmap(source, segW, segH, true)
+
+                  val segResult: SubjectSegmentationResult? = suspendCancellableCoroutine { cont ->
+                      val input = InputImage.fromBitmap(segBmp, 0)
                       segmenter.process(input)
-                          .addOnSuccessListener { mask ->
-                              if (cont.isActive) cont.resume(mask)
+                          .addOnSuccessListener { res ->
+                              if (cont.isActive) cont.resume(res)
                           }
                           .addOnFailureListener {
                               if (cont.isActive) cont.resume(null)
                           }
-                  } ?: return@withContext source
-
-                  val blurRadius = ((9.0f - fStop).coerceIn(1f, 7.6f) * 2.2f).roundToInt().coerceIn(2, 16)
-                  val blurredBg = fastBoxBlur(source, blurRadius)
-
-                  val w = source.width
-                  val h = source.height
-                  val maskW = maskResult.width
-                  val maskH = maskResult.height
-                  val buffer = maskResult.buffer
-                  buffer.rewind()
-
-                  val maskFloats = FloatArray(maskW * maskH)
-                  for (i in maskFloats.indices) {
-                      maskFloats[i] = buffer.float
                   }
+                  segBmp.recycle()
+
+                  var usedAi = false
+                  var rawMask: FloatArray? = null
+                  val maskBuf = segResult?.foregroundConfidenceMask
+                  if (maskBuf != null && maskBuf.remaining() >= segW * segH) {
+                      maskBuf.rewind()
+                      val arr = FloatArray(segW * segH)
+                      maskBuf.get(arr)
+                      var fgCount = 0
+                      for (v in arr) {
+                          if (v > 0.45f) fgCount++
+                      }
+                      val fgRatio = fgCount.toFloat() / arr.size
+                      if (fgRatio in 0.015f..0.92f) {
+                          rawMask = arr
+                          usedAi = true
+                      }
+                  }
+
+                  val smoothMask = if (rawMask != null) {
+                      refineAndFeatherMask(rawMask, segW, segH)
+                  } else {
+                      buildFocalPlaneMask(segW, segH, focusX, focusY)
+                  }
+
+                  val blurRadius = ((8.5f - fStop).coerceIn(0.5f, 7.1f) * 2.1f).roundToInt().coerceIn(2, 16)
+                  val blurredBg = backgroundWeightedGaussianBlur(source, smoothMask, segW, segH, blurRadius)
 
                   val fgPixels = IntArray(w * h)
                   val bgPixels = IntArray(w * h)
@@ -262,15 +460,17 @@ jobs:
                   source.getPixels(fgPixels, 0, w, 0, 0, w, h)
                   blurredBg.getPixels(bgPixels, 0, w, 0, 0, w, h)
 
+                  val maxX = max(1, w - 1).toFloat()
+                  val maxY = max(1, h - 1).toFloat()
+
                   for (y in 0 until h) {
-                      val my = ((y.toFloat() / h) * maskH).toInt().coerceIn(0, maskH - 1)
-                      val mRow = my * maskW
-                      val pRow = y * w
+                      val ny = y / maxY
+                      val row = y * w
                       for (x in 0 until w) {
-                          val mx = ((x.toFloat() / w) * maskW).toInt().coerceIn(0, maskW - 1)
-                          val conf = maskFloats[mRow + mx].coerceIn(0f, 1f)
-                          val alpha = ((conf - 0.15f) / 0.70f).coerceIn(0f, 1f)
-                          val idx = pRow + x
+                          val nx = x / maxX
+                          val rawAlpha = sampleMaskBilinear(smoothMask, segW, segH, nx, ny)
+                          val alpha = smoothstep(0.12f, 0.88f, rawAlpha)
+                          val idx = row + x
                           val fg = fgPixels[idx]
                           val bg = bgPixels[idx]
 
@@ -281,53 +481,241 @@ jobs:
                       }
                   }
                   blurredBg.recycle()
-                  Bitmap.createBitmap(outPixels, w, h, Bitmap.Config.ARGB_8888)
+                  Pair(Bitmap.createBitmap(outPixels, w, h, Bitmap.Config.ARGB_8888), usedAi)
               }
 
-              private fun fastBoxBlur(source: Bitmap, radius: Int): Bitmap {
-                  val scale = 4
-                  val sw = max(1, source.width / scale)
-                  val sh = max(1, source.height / scale)
-                  val small = Bitmap.createScaledBitmap(source, sw, sh, true)
-                  val pixels = IntArray(sw * sh)
-                  val temp = IntArray(sw * sh)
-                  small.getPixels(pixels, 0, sw, 0, 0, sw, sh)
+              private fun refineAndFeatherMask(raw: FloatArray, w: Int, h: Int): FloatArray {
+                  val closed = morphologicalClose(raw, w, h, radius = 2)
+                  return boxBlurFloatMask(closed, w, h, radius = 3, passes = 2)
+              }
 
-                  val r = radius.coerceIn(1, 12)
-                  repeat(2) {
-                      for (y in 0 until sh) {
-                          val row = y * sw
-                          for (x in 0 until sw) {
-                              var sr = 0; var sg = 0; var sb = 0; var count = 0
-                              for (dx in -r..r) {
-                                  val nx = (x + dx).coerceIn(0, sw - 1)
-                                  val c = pixels[row + nx]
-                                  sr += Color.red(c); sg += Color.green(c); sb += Color.blue(c)
-                                  count++
-                              }
-                              temp[row + x] = Color.argb(255, sr / count, sg / count, sb / count)
+              private fun morphologicalClose(src: FloatArray, w: Int, h: Int, radius: Int): FloatArray {
+                  val dilH = FloatArray(w * h)
+                  val dil = FloatArray(w * h)
+                  for (y in 0 until h) {
+                      val row = y * w
+                      for (x in 0 until w) {
+                          var m = 0f
+                          for (dx in -radius..radius) {
+                              val v = src[row + (x + dx).coerceIn(0, w - 1)]
+                              if (v > m) m = v
+                          }
+                          dilH[row + x] = m
+                      }
+                  }
+                  for (x in 0 until w) {
+                      for (y in 0 until h) {
+                          var m = 0f
+                          for (dy in -radius..radius) {
+                              val v = dilH[(y + dy).coerceIn(0, h - 1) * w + x]
+                              if (v > m) m = v
+                          }
+                          dil[y * w + x] = m
+                      }
+                  }
+                  val eroH = FloatArray(w * h)
+                  val out = FloatArray(w * h)
+                  for (y in 0 until h) {
+                      val row = y * w
+                      for (x in 0 until w) {
+                          var m = 1f
+                          for (dx in -radius..radius) {
+                              val v = dil[row + (x + dx).coerceIn(0, w - 1)]
+                              if (v < m) m = v
+                          }
+                          eroH[row + x] = m
+                      }
+                  }
+                  for (x in 0 until w) {
+                      for (y in 0 until h) {
+                          var m = 1f
+                          for (dy in -radius..radius) {
+                              val v = eroH[(y + dy).coerceIn(0, h - 1) * w + x]
+                              if (v < m) m = v
+                          }
+                          out[y * w + x] = m
+                      }
+                  }
+                  return out
+              }
+
+              private fun boxBlurFloatMask(src: FloatArray, w: Int, h: Int, radius: Int, passes: Int): FloatArray {
+                  val cur = src.copyOf()
+                  val tmp = FloatArray(w * h)
+                  val r = radius.coerceIn(1, max(1, min(w, h) / 2))
+                  val win = (2 * r + 1).toFloat()
+                  repeat(passes) {
+                      for (y in 0 until h) {
+                          val row = y * w
+                          var sum = 0f
+                          for (dx in -r..r) sum += cur[row + dx.coerceIn(0, w - 1)]
+                          tmp[row] = sum / win
+                          for (x in 1 until w) {
+                              sum += cur[row + (x + r).coerceIn(0, w - 1)] -
+                                  cur[row + (x - r - 1).coerceIn(0, w - 1)]
+                              tmp[row + x] = sum / win
                           }
                       }
-                      for (x in 0 until sw) {
-                          for (y in 0 until sh) {
-                              var sr = 0; var sg = 0; var sb = 0; var count = 0
-                              for (dy in -r..r) {
-                                  val ny = (y + dy).coerceIn(0, sh - 1)
-                                  val c = temp[ny * sw + x]
-                                  sr += Color.red(c); sg += Color.green(c); sb += Color.blue(c)
-                                  count++
-                              }
-                              pixels[y * sw + x] = Color.argb(255, sr / count, sg / count, sb / count)
+                      for (x in 0 until w) {
+                          var sum = 0f
+                          for (dy in -r..r) sum += tmp[dy.coerceIn(0, h - 1) * w + x]
+                          cur[x] = sum / win
+                          for (y in 1 until h) {
+                              sum += tmp[(y + r).coerceIn(0, h - 1) * w + x] -
+                                  tmp[(y - r - 1).coerceIn(0, h - 1) * w + x]
+                              cur[y * w + x] = sum / win
                           }
                       }
                   }
-                  small.setPixels(pixels, 0, sw, 0, 0, sw, sh)
+                  return cur
+              }
+
+              private fun buildFocalPlaneMask(w: Int, h: Int, focusX: Float, focusY: Float): FloatArray {
+                  val mask = FloatArray(w * h)
+                  for (y in 0 until h) {
+                      val ny = y.toFloat() / max(1, h - 1)
+                      val dy = abs(ny - focusY)
+                      val row = y * w
+                      for (x in 0 until w) {
+                          val nx = x.toFloat() / max(1, w - 1)
+                          val dx = abs(nx - focusX) * 0.45f
+                          val dist = max(dy, dx)
+                          mask[row + x] = 1f - smoothstep(0.14f, 0.42f, dist)
+                      }
+                  }
+                  return mask
+              }
+
+              private fun backgroundWeightedGaussianBlur(
+                  source: Bitmap,
+                  fgMask: FloatArray,
+                  maskW: Int,
+                  maskH: Int,
+                  radius: Int
+              ): Bitmap {
+                  val scale = 3
+                  val bw = max(1, source.width / scale)
+                  val bh = max(1, source.height / scale)
+                  val small = Bitmap.createScaledBitmap(source, bw, bh, true)
+                  val pixels = IntArray(bw * bh)
+                  val temp = IntArray(bw * bh)
+                  small.getPixels(pixels, 0, bw, 0, 0, bw, bh)
+
+                  val bgWeights = FloatArray(bw * bh)
+                  val maxBx = max(1, bw - 1).toFloat()
+                  val maxBy = max(1, bh - 1).toFloat()
+                  for (y in 0 until bh) {
+                      val ny = y / maxBy
+                      val row = y * bw
+                      for (x in 0 until bw) {
+                          val fg = sampleMaskBilinear(fgMask, maskW, maskH, x / maxBx, ny)
+                          bgWeights[row + x] = (1f - fg).coerceIn(0.02f, 1f)
+                      }
+                  }
+
+                  val r = radius.coerceIn(2, 16)
+
+                  for (y in 0 until bh) {
+                      val row = y * bw
+                      for (x in 0 until bw) {
+                          var sr = 0f; var sg = 0f; var sb = 0f; var sw = 0f
+                          for (dx in -r..r) {
+                              val nx = (x + dx).coerceIn(0, bw - 1)
+                              val wt = bgWeights[row + nx]
+                              val c = pixels[row + nx]
+                              sr += Color.red(c) * wt
+                              sg += Color.green(c) * wt
+                              sb += Color.blue(c) * wt
+                              sw += wt
+                          }
+                          temp[row + x] = Color.argb(255, clamp((sr / sw).roundToInt()), clamp((sg / sw).roundToInt()), clamp((sb / sw).roundToInt()))
+                      }
+                  }
+                  for (x in 0 until bw) {
+                      for (y in 0 until bh) {
+                          var sr = 0f; var sg = 0f; var sb = 0f; var sw = 0f
+                          for (dy in -r..r) {
+                              val ny = (y + dy).coerceIn(0, bh - 1)
+                              val wt = bgWeights[ny * bw + x]
+                              val c = temp[ny * bw + x]
+                              sr += Color.red(c) * wt
+                              sg += Color.green(c) * wt
+                              sb += Color.blue(c) * wt
+                              sw += wt
+                          }
+                          pixels[y * bw + x] = Color.argb(255, clamp((sr / sw).roundToInt()), clamp((sg / sw).roundToInt()), clamp((sb / sw).roundToInt()))
+                      }
+                  }
+
+                  val win = 2 * r + 1
+                  repeat(2) {
+                      for (y in 0 until bh) {
+                          val row = y * bw
+                          var sr = 0; var sg = 0; var sb = 0
+                          for (dx in -r..r) {
+                              val c = pixels[row + dx.coerceIn(0, bw - 1)]
+                              sr += Color.red(c); sg += Color.green(c); sb += Color.blue(c)
+                          }
+                          temp[row] = Color.argb(255, clamp(sr / win), clamp(sg / win), clamp(sb / win))
+                          for (x in 1 until bw) {
+                              val cAdd = pixels[row + (x + r).coerceIn(0, bw - 1)]
+                              val cRem = pixels[row + (x - r - 1).coerceIn(0, bw - 1)]
+                              sr += Color.red(cAdd) - Color.red(cRem)
+                              sg += Color.green(cAdd) - Color.green(cRem)
+                              sb += Color.blue(cAdd) - Color.blue(cRem)
+                              temp[row + x] = Color.argb(255, clamp(sr / win), clamp(sg / win), clamp(sb / win))
+                          }
+                      }
+                      for (x in 0 until bw) {
+                          var sr = 0; var sg = 0; var sb = 0
+                          for (dy in -r..r) {
+                              val c = temp[dy.coerceIn(0, bh - 1) * bw + x]
+                              sr += Color.red(c); sg += Color.green(c); sb += Color.blue(c)
+                          }
+                          pixels[x] = Color.argb(255, clamp(sr / win), clamp(sg / win), clamp(sb / win))
+                          for (y in 1 until bh) {
+                              val cAdd = temp[(y + r).coerceIn(0, bh - 1) * bw + x]
+                              val cRem = temp[(y - r - 1).coerceIn(0, bh - 1) * bw + x]
+                              sr += Color.red(cAdd) - Color.red(cRem)
+                              sg += Color.green(cAdd) - Color.green(cRem)
+                              sb += Color.blue(cAdd) - Color.blue(cRem)
+                              pixels[y * bw + x] = Color.argb(255, clamp(sr / win), clamp(sg / win), clamp(sb / win))
+                          }
+                      }
+                  }
+
+                  small.setPixels(pixels, 0, bw, 0, 0, bw, bh)
                   val upscaled = Bitmap.createScaledBitmap(small, source.width, source.height, true)
                   small.recycle()
                   return upscaled
               }
 
-              fun saveBitmapToGallery(context: Context, bitmap: Bitmap, prefix: String): Uri? {
+              private fun sampleMaskBilinear(mask: FloatArray, w: Int, h: Int, nx: Float, ny: Float): Float {
+                  val fx = (nx * (w - 1)).coerceIn(0f, (w - 1).toFloat())
+                  val fy = (ny * (h - 1)).coerceIn(0f, (h - 1).toFloat())
+                  val x0 = fx.toInt()
+                  val y0 = fy.toInt()
+                  val x1 = min(w - 1, x0 + 1)
+                  val y1 = min(h - 1, y0 + 1)
+                  val tx = fx - x0
+                  val ty = fy - y0
+
+                  val v00 = mask[y0 * w + x0]
+                  val v10 = mask[y0 * w + x1]
+                  val v01 = mask[y1 * w + x0]
+                  val v11 = mask[y1 * w + x1]
+
+                  val top = v00 + (v10 - v00) * tx
+                  val bot = v01 + (v11 - v01) * tx
+                  return top + (bot - top) * ty
+              }
+
+              private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+                  val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+                  return t * t * (3f - 2f * t)
+              }
+
+              suspend fun saveBitmapToGallery(context: Context, bitmap: Bitmap, prefix: String): Uri? = withContext(Dispatchers.IO) {
                   val name = "${prefix}_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
                   val values = ContentValues().apply {
                       put(MediaStore.MediaColumns.DISPLAY_NAME, "$name.jpg")
@@ -337,10 +725,10 @@ jobs:
                   val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                   uri?.let {
                       context.contentResolver.openOutputStream(it)?.use { out ->
-                          bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                          bitmap.compress(Bitmap.CompressFormat.JPEG, 97, out)
                       }
                   }
-                  return uri
+                  uri
               }
 
               private fun clamp(v: Int): Int = min(255, max(0, v))
@@ -377,6 +765,8 @@ jobs:
           import androidx.camera.core.ImageCaptureException
           import androidx.camera.core.ImageProxy
           import androidx.camera.core.Preview
+          import androidx.camera.extensions.ExtensionMode
+          import androidx.camera.extensions.ExtensionsManager
           import androidx.camera.lifecycle.ProcessCameraProvider
           import androidx.camera.video.MediaStoreOutputOptions
           import androidx.camera.video.Quality
@@ -408,6 +798,7 @@ jobs:
           import androidx.compose.ui.geometry.Offset
           import androidx.compose.ui.graphics.Brush
           import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.drawscope.Stroke
           import androidx.compose.ui.input.pointer.pointerInput
           import androidx.compose.ui.platform.LocalContext
           import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -448,6 +839,7 @@ jobs:
                   WindowCompat.setDecorFitsSystemWindows(window, false)
                   window.statusBarColor = android.graphics.Color.TRANSPARENT
                   window.navigationBarColor = android.graphics.Color.BLACK
+                  ImageProcessor.ensureModelReady(applicationContext)
                   setContent {
                       AuraCamApp()
                   }
@@ -508,8 +900,9 @@ jobs:
 
               var currentMode by remember { mutableStateOf(CameraMode.PORTRAIT_ZOOM) }
               var selectedZoom by remember { mutableFloatStateOf(4f) }
-              var fStop by remember { mutableFloatStateOf(1.8f) }
+              var fStop by remember { mutableFloatStateOf(2.2f) }
               var evIndex by remember { mutableIntStateOf(0) }
+              var isHdrEnabled by remember { mutableStateOf(true) }
               var isMicEnabled by remember { mutableStateOf(true) }
               var isBackCamera by remember { mutableStateOf(true) }
               var isProcessing by remember { mutableStateOf(false) }
@@ -518,6 +911,10 @@ jobs:
               var videoBadgeText by remember { mutableStateOf("4K 60fps") }
               var tiltDegrees by remember { mutableFloatStateOf(0f) }
 
+              var focusNormX by remember { mutableFloatStateOf(0.5f) }
+              var focusNormY by remember { mutableFloatStateOf(0.5f) }
+              var tapIndicator by remember { mutableStateOf<Offset?>(null) }
+
               var camera by remember { mutableStateOf<Camera?>(null) }
               var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
               var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
@@ -525,6 +922,13 @@ jobs:
               val previewView = remember {
                   PreviewView(context).apply {
                       scaleType = PreviewView.ScaleType.FILL_CENTER
+                  }
+              }
+
+              LaunchedEffect(tapIndicator) {
+                  if (tapIndicator != null) {
+                      delay(900)
+                      tapIndicator = null
                   }
               }
 
@@ -558,66 +962,97 @@ jobs:
                   }
               }
 
-              LaunchedEffect(currentMode, isBackCamera) {
+              LaunchedEffect(currentMode, isBackCamera, isHdrEnabled) {
                   val providerFuture = ProcessCameraProvider.getInstance(context)
+                  val mainExecutor = ContextCompat.getMainExecutor(context)
+
                   providerFuture.addListener({
                       val provider = providerFuture.get()
-                      provider.unbindAll()
+                      val baseSelector = if (isBackCamera) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
 
-                      val selector = if (isBackCamera) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
+                      fun bindCamera(selector: CameraSelector, usingHwHdr: Boolean) {
+                          provider.unbindAll()
 
-                      val previewBuilder = Preview.Builder()
-                      Camera2Interop.Extender(previewBuilder).apply {
-                          setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-                          if (currentMode == CameraMode.VIDEO) {
+                          val previewBuilder = Preview.Builder()
+                          if (!usingHwHdr) {
+                              Camera2Interop.Extender(previewBuilder).apply {
+                                  setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                                  if (currentMode == CameraMode.VIDEO) {
+                                      setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+                                  }
+                              }
+                          }
+                          val preview = previewBuilder.build().also {
+                              it.setSurfaceProvider(previewView.surfaceProvider)
+                          }
+
+                          val imgBuilder = ImageCapture.Builder()
+                              .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                          if (!usingHwHdr) {
+                              Camera2Interop.Extender(imgBuilder).apply {
+                                  setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                                  setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
+                                  setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                              }
+                          }
+                          val imgCap = imgBuilder.build()
+
+                          val recorder = Recorder.Builder()
+                              .setQualitySelector(QualitySelector.fromOrderedList(listOf(Quality.UHD, Quality.FHD, Quality.HD)))
+                              .build()
+                          val vidBuilder = VideoCapture.Builder(recorder)
+                          Camera2Interop.Extender(vidBuilder).apply {
+                              setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                               setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
                           }
-                      }
-                      val preview = previewBuilder.build().also {
-                          it.setSurfaceProvider(previewView.surfaceProvider)
-                      }
+                          val vidCap = vidBuilder.build()
 
-                      val imgBuilder = ImageCapture.Builder()
-                          .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                      Camera2Interop.Extender(imgBuilder).apply {
-                          setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-                          setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
-                          setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-                      }
-                      val imgCap = imgBuilder.build()
+                          try {
+                              val boundCam = if (currentMode == CameraMode.VIDEO) {
+                                  provider.bindToLifecycle(lifecycleOwner, selector, preview, vidCap)
+                              } else {
+                                  provider.bindToLifecycle(lifecycleOwner, selector, preview, imgCap)
+                              }
+                              camera = boundCam
+                              imageCapture = imgCap
+                              videoCapture = vidCap
 
-                      val recorder = Recorder.Builder()
-                          .setQualitySelector(QualitySelector.fromOrderedList(listOf(Quality.UHD, Quality.FHD, Quality.HD)))
-                          .build()
-                      val vidBuilder = VideoCapture.Builder(recorder)
-                      Camera2Interop.Extender(vidBuilder).apply {
-                          setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-                          setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
-                      }
-                      val vidCap = vidBuilder.build()
+                              val fpsRanges = Camera2CameraInfo.from(boundCam.cameraInfo)
+                                  .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                              val supports60 = fpsRanges?.any { it.upper >= 60 } == true
+                              videoBadgeText = if (supports60) "4K 60fps" else "4K 30fps"
 
-                      try {
-                          val boundCam = if (currentMode == CameraMode.VIDEO) {
-                              provider.bindToLifecycle(lifecycleOwner, selector, preview, vidCap)
-                          } else {
-                              provider.bindToLifecycle(lifecycleOwner, selector, preview, imgCap)
+                              val maxZ = boundCam.cameraInfo.zoomState.value?.maxZoomRatio ?: 4f
+                              boundCam.cameraControl.setZoomRatio(selectedZoom.coerceAtMost(maxZ))
+                              boundCam.cameraControl.setExposureCompensationIndex(evIndex)
+                          } catch (e: Exception) {
+                              if (usingHwHdr) {
+                                  bindCamera(baseSelector, false)
+                              } else {
+                                  Toast.makeText(context, "Camera init error: ${e.message}", Toast.LENGTH_SHORT).show()
+                              }
                           }
-                          camera = boundCam
-                          imageCapture = imgCap
-                          videoCapture = vidCap
-
-                          val fpsRanges = Camera2CameraInfo.from(boundCam.cameraInfo)
-                              .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                          val supports60 = fpsRanges?.any { it.upper >= 60 } == true
-                          videoBadgeText = if (supports60) "4K 60fps" else "4K 30fps"
-
-                          val maxZ = boundCam.cameraInfo.zoomState.value?.maxZoomRatio ?: 4f
-                          boundCam.cameraControl.setZoomRatio(selectedZoom.coerceAtMost(maxZ))
-                          boundCam.cameraControl.setExposureCompensationIndex(evIndex)
-                      } catch (e: Exception) {
-                          Toast.makeText(context, "Camera init error: ${e.message}", Toast.LENGTH_SHORT).show()
                       }
-                  }, ContextCompat.getMainExecutor(context))
+
+                      if (isHdrEnabled && currentMode != CameraMode.VIDEO) {
+                          val extFuture = ExtensionsManager.getInstanceAsync(context, provider)
+                          extFuture.addListener({
+                              try {
+                                  val extManager = extFuture.get()
+                                  if (extManager.isExtensionAvailable(baseSelector, ExtensionMode.HDR)) {
+                                      val hdrSelector = extManager.getExtensionEnabledCameraSelector(baseSelector, ExtensionMode.HDR)
+                                      bindCamera(hdrSelector, true)
+                                  } else {
+                                      bindCamera(baseSelector, false)
+                                  }
+                              } catch (_: Exception) {
+                                  bindCamera(baseSelector, false)
+                              }
+                          }, mainExecutor)
+                      } else {
+                          bindCamera(baseSelector, false)
+                      }
+                  }, mainExecutor)
               }
 
               LaunchedEffect(selectedZoom, camera) {
@@ -687,8 +1122,12 @@ jobs:
                               verticalAlignment = Alignment.CenterVertically
                           ) {
                               Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                  StatusChip("RAW")
-                                  StatusChip("OIS")
+                                  StatusChip(
+                                      text = if (isHdrEnabled) "HDR+" else "HDR OFF",
+                                      isGold = isHdrEnabled,
+                                      onClick = { if (!isProcessing) isHdrEnabled = !isHdrEnabled }
+                                  )
+                                  StatusChip(text = "OIS")
                               }
                               Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                   Text("${focalLengthMm}mm", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Light)
@@ -712,6 +1151,11 @@ jobs:
                           .background(Color.Black)
                           .pointerInput(Unit) {
                               detectTapGestures { offset ->
+                                  if (size.width > 0 && size.height > 0) {
+                                      focusNormX = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                      focusNormY = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                  }
+                                  tapIndicator = offset
                                   val factory = previewView.meteringPointFactory
                                   val point = factory.createPoint(offset.x, offset.y)
                                   camera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
@@ -719,6 +1163,17 @@ jobs:
                           }
                   ) {
                       AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+
+                      tapIndicator?.let { pos ->
+                          Canvas(modifier = Modifier.fillMaxSize()) {
+                              drawCircle(
+                                  color = ChampagneGold,
+                                  radius = 34.dp.toPx(),
+                                  center = pos,
+                                  style = Stroke(width = 1.6.dp.toPx())
+                              )
+                          }
+                      }
 
                       if (currentMode == CameraMode.VIDEO) {
                           val isLevel = abs(tiltDegrees) < 1.8f
@@ -743,7 +1198,12 @@ jobs:
                                   .background(CharcoalGlass)
                                   .padding(horizontal = 14.dp, vertical = 6.dp)
                           ) {
-                              Text("กำลังประมวลผลภาพ...", color = ChampagneGold, fontSize = 12.sp)
+                              val label = if (currentMode == CameraMode.PORTRAIT_ZOOM) {
+                                  "กำลังดึง HDR 4x และเกลี่ยโบเก้..."
+                              } else {
+                                  "กำลังดึงรายละเอียด HDR+ 4x..."
+                              }
+                              Text(label, color = ChampagneGold, fontSize = 12.sp)
                           }
                       }
 
@@ -883,16 +1343,36 @@ jobs:
                                                       val rotation = image.imageInfo.rotationDegrees
                                                       image.close()
                                                       scope.launch {
-                                                          var finalBmp = ImageProcessor.rotateBitmap(rawBitmap, rotation)
-                                                          if (selectedZoom >= 2.5f) {
-                                                              finalBmp = ImageProcessor.enhanceZoomDetail(finalBmp, selectedZoom)
+                                                          val rotated = ImageProcessor.rotateBitmap(rawBitmap, rotation)
+                                                          if (rotated !== rawBitmap) rawBitmap.recycle()
+
+                                                          val enhanced = ImageProcessor.enhanceZoomAndHdr(rotated, selectedZoom, isHdrEnabled)
+                                                          if (enhanced !== rotated) rotated.recycle()
+
+                                                          var finalBmp = enhanced
+                                                          var statusMsg = if (isHdrEnabled) {
+                                                              "บันทึกแล้ว (HDR+ ${selectedZoom.toInt()}x)"
+                                                          } else {
+                                                              "บันทึกรูปแล้ว (Pictures/AuraCam)"
                                                           }
+
                                                           if (currentMode == CameraMode.PORTRAIT_ZOOM) {
-                                                              finalBmp = ImageProcessor.applyPortraitBokeh(finalBmp, fStop)
+                                                              val (bokehBmp, usedAi) = ImageProcessor.applyPortraitBokeh(
+                                                                  enhanced, fStop, focusNormX, focusNormY
+                                                              )
+                                                              if (bokehBmp !== enhanced) enhanced.recycle()
+                                                              finalBmp = bokehBmp
+                                                              statusMsg = if (usedAi) {
+                                                                  "บันทึกแล้ว (HDR+ 4x + AI โบเก้)"
+                                                              } else {
+                                                                  "บันทึกแล้ว (HDR+ 4x + โบเก้ระยะโฟกัส)"
+                                                              }
                                                           }
+
                                                           ImageProcessor.saveBitmapToGallery(context, finalBmp, currentMode.name)
+                                                          finalBmp.recycle()
                                                           isProcessing = false
-                                                          Toast.makeText(context, "บันทึกรูปแล้ว (Pictures/AuraCam)", Toast.LENGTH_SHORT).show()
+                                                          Toast.makeText(context, statusMsg, Toast.LENGTH_SHORT).show()
                                                       }
                                                   }
 
@@ -964,14 +1444,16 @@ jobs:
           }
 
           @Composable
-          fun StatusChip(text: String) {
-              Box(
-                  modifier = Modifier
-                      .clip(RoundedCornerShape(4.dp))
-                      .border(0.8.dp, Color.White.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
-                      .padding(horizontal = 6.dp, vertical = 2.dp)
-              ) {
-                  Text(text, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+          fun StatusChip(text: String, isGold: Boolean = false, onClick: (() -> Unit)? = null) {
+              val borderColor = if (isGold) ChampagneGold else Color.White.copy(alpha = 0.45f)
+              val textColor = if (isGold) ChampagneGold else Color.White.copy(alpha = 0.85f)
+              val mod = Modifier
+                  .clip(RoundedCornerShape(4.dp))
+                  .border(0.9.dp, borderColor, RoundedCornerShape(4.dp))
+                  .let { if (onClick != null) it.clickable { onClick() } else it }
+                  .padding(horizontal = 7.dp, vertical = 3.dp)
+              Box(modifier = mod) {
+                  Text(text, color = textColor, fontSize = 10.sp, fontWeight = FontWeight.Medium)
               }
           }
 
@@ -1025,5 +1507,5 @@ jobs:
       - name: Upload AuraCam A55 APK
         uses: actions/upload-artifact@v4
         with:
-          name: AuraCam-A55-Luxury-APK
+          name: AuraCam-A55-v1.2-HDR4x-APK
           path: app/build/outputs/apk/debug/app-debug.apk
