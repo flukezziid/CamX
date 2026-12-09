@@ -26,7 +26,7 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Generate AuraCam A55 v2.1 Optical Super-Res Project
+      - name: Generate AuraCam A55 v3.0 Ultra Pro Project
         run: |
           mkdir -p app/src/main/java/com/auracam/a55
           mkdir -p app/src/main/res/values
@@ -78,8 +78,8 @@ jobs:
                   applicationId = "com.auracam.a55"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 5
-                  versionName = "2.1-SuperRes"
+                  versionCode = 6
+                  versionName = "3.0-UltraPro"
                   ndk {
                       abiFilters += listOf("arm64-v8a")
                   }
@@ -207,11 +207,19 @@ jobs:
           import kotlin.math.pow
           import kotlin.math.roundToInt
 
+          enum class ColorProfile(val label: String) {
+              NATURAL("NATURAL"),
+              LEICA("LEICA"),
+              FILM("FILM"),
+              MONO("MONO")
+          }
+
           data class ProcessResult(
               val uri: Uri?,
+              val thumbnail: Bitmap?,
               val mergedFrames: Int,
-              val usedAiDepth: Boolean,
-              val usedSuperRes: Boolean
+              val usedPhysicalHdr: Boolean,
+              val usedAiDepth: Boolean
           )
 
           object AuraEngine {
@@ -244,7 +252,6 @@ jobs:
                   }
               }
 
-              // Converts Bitmap immediately to native C++ BGR Mat (frees Java heap immediately!)
               fun bitmapToPreparedBgrMat(source: Bitmap, rotationDegrees: Int, maxDim: Int = 3840): Mat? {
                   if (!openCvReady) {
                       openCvReady = try { OpenCVLoader.initLocal() } catch (_: Throwable) { false }
@@ -298,41 +305,81 @@ jobs:
                   return resized
               }
 
-              suspend fun processBurstAndSave(
+              suspend fun processProBurstAndSave(
                   context: Context,
-                  frames: List<Mat>,
+                  baseFrames: List<Mat>,
+                  underMat: Mat?,
+                  overMat: Mat?,
                   zoomRatio: Float,
                   enableHdr: Boolean,
+                  colorProfile: ColorProfile,
                   isPortrait: Boolean,
                   fStop: Float,
                   focusX: Float,
                   focusY: Float,
                   modePrefix: String
               ): ProcessResult = withContext(Dispatchers.Default) {
-                  if (frames.isEmpty()) return@withContext ProcessResult(null, 0, false, false)
-
-                  // 1. Lucky Frame Selection + Sub-Pixel 2-Level Pyramid ECC Alignment + Lanczos4 Fusion
-                  val (fusedBgr, alignedCount) = alignAndFuseSubPixel(frames)
-
-                  // 2. Local Dark-Channel Dehaze (clears telephoto lens flare / grey veil)
-                  val dehazedBgr = applyLocalDarkChannelDehaze(fusedBgr, zoomRatio)
-                  fusedBgr.release()
-
-                  // 3. Chroma-Only Denoise + Damped Richardson-Lucy Optical Deconvolution + Balanced Mertens HDR
-                  val crispBgr = applyOpticalSuperResIsp(dehazedBgr, zoomRatio, enableHdr)
-                  dehazedBgr.release()
-
-                  // 4. Optical Perspective Ground-Plane 5-Layer Linear-Light Bokeh (Portrait Zoom)
-                  var usedAi = false
-                  val finalBgr = if (isPortrait) {
-                      val (bokehMat, aiOk) = applyOpticalDepthBokeh(crispBgr, fStop, focusX, focusY)
-                      usedAi = aiOk
-                      crispBgr.release()
-                      bokehMat
-                  } else {
-                      crispBgr
+                  if (baseFrames.isEmpty()) {
+                      underMat?.release()
+                      overMat?.release()
+                      return@withContext ProcessResult(null, null, 0, false, false)
                   }
 
+                  // 1. Sub-Pixel Pyramid ECC Super-Res Fusion on Base Frames
+                  val (baseFusedBgr, baseMerged) = alignAndFuseSubPixel(baseFrames)
+
+                  // 2. Real Physical Exposure Bracketing HDR (or Synthetic Mertens Fallback)
+                  var totalMerged = baseMerged
+                  var usedPhysicalHdr = false
+                  val hdrBgr = if (enableHdr) {
+                      val (fusedHdr, physCount) = fusePhysicalOrSyntheticHdr(baseFusedBgr, underMat, overMat)
+                      baseFusedBgr.release()
+                      if (physCount > 0) {
+                          usedPhysicalHdr = true
+                          totalMerged += physCount
+                      }
+                      fusedHdr
+                  } else {
+                      underMat?.release()
+                      overMat?.release()
+                      baseFusedBgr
+                  }
+
+                  // 3. Local Dark-Channel Dehaze (clears telephoto flare / veil)
+                  val dehazedBgr = applyLocalDarkChannelDehaze(hdrBgr, zoomRatio)
+                  hdrBgr.release()
+
+                  // 4. Resolution-Adaptive Damped Richardson-Lucy Deconvolution + Dual-Scale Acutance
+                  val crispBgr = applyAdaptiveSuperResIsp(dehazedBgr, zoomRatio)
+                  dehazedBgr.release()
+
+                  // 5. Luxury Color Grading Profile
+                  val gradedBgr = applyColorProfile(crispBgr, colorProfile)
+                  crispBgr.release()
+
+                  // 6. Optical Ground-Plane 5-Layer Linear-Light Bokeh (Portrait Zoom)
+                  var usedAi = false
+                  val finalBgr = if (isPortrait) {
+                      val (bokehMat, aiOk) = applyOpticalDepthBokeh(gradedBgr, fStop, focusX, focusY)
+                      usedAi = aiOk
+                      gradedBgr.release()
+                      bokehMat
+                  } else {
+                      gradedBgr
+                  }
+
+                  // Build small square thumbnail for viewfinder gallery button
+                  val thumbSize = 144
+                  val thumbMat = Mat()
+                  val thumbRgba = Mat()
+                  Imgproc.resize(finalBgr, thumbMat, Size(thumbSize.toDouble(), thumbSize.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                  Imgproc.cvtColor(thumbMat, thumbRgba, Imgproc.COLOR_BGR2RGBA)
+                  thumbMat.release()
+                  val thumbBmp = Bitmap.createBitmap(thumbSize, thumbSize, Bitmap.Config.ARGB_8888)
+                  Utils.matToBitmap(thumbRgba, thumbBmp)
+                  thumbRgba.release()
+
+                  // Save full-resolution image
                   val rgba = Mat()
                   Imgproc.cvtColor(finalBgr, rgba, Imgproc.COLOR_BGR2RGBA)
                   finalBgr.release()
@@ -344,7 +391,7 @@ jobs:
                   val uri = saveBitmapToGallery(context, outBmp, modePrefix)
                   outBmp.recycle()
 
-                  ProcessResult(uri, alignedCount, usedAi, true)
+                  ProcessResult(uri, thumbBmp, totalMerged, usedPhysicalHdr, usedAi)
               }
 
               private fun measureCenterSharpness(bgr: Mat): Double {
@@ -378,11 +425,90 @@ jobs:
                   return s * s
               }
 
-              // Engine 1: Lucky Frame Anchor + Sub-Pixel Pyramid ECC (0.05px precision) + Lanczos4 Fusion
+              private fun alignSingleToRefEcc(
+                  refCoarse: Mat,
+                  refFine: Mat,
+                  refW: Int,
+                  refH: Int,
+                  coarseSize: Size,
+                  fineSize: Size,
+                  curRaw: Mat,
+                  minCorrFine: Double = 0.80
+              ): Mat? {
+                  val curBgr = if (curRaw.cols() != refW || curRaw.rows() != refH) {
+                      val tmp = Mat()
+                      Imgproc.resize(curRaw, tmp, Size(refW.toDouble(), refH.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
+                      tmp
+                  } else {
+                      curRaw
+                  }
+
+                  val curGrayFull = Mat()
+                  Imgproc.cvtColor(curBgr, curGrayFull, Imgproc.COLOR_BGR2GRAY)
+                  val curCoarse = Mat()
+                  val curFine = Mat()
+                  Imgproc.resize(curGrayFull, curCoarse, coarseSize, 0.0, 0.0, Imgproc.INTER_AREA)
+                  Imgproc.resize(curGrayFull, curFine, fineSize, 0.0, 0.0, Imgproc.INTER_AREA)
+                  curGrayFull.release()
+
+                  val criteriaCoarse = TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 28, 1e-3)
+                  val criteriaFine = TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 24, 1e-4)
+                  val warpMat = Mat.eye(2, 3, CvType.CV_32FC1)
+                  var eccOk = false
+                  try {
+                      val ccCoarse = Video.findTransformECC(refCoarse, curCoarse, warpMat, Video.MOTION_EUCLIDEAN, criteriaCoarse)
+                      if (ccCoarse > 0.72) {
+                          val mData = FloatArray(6)
+                          warpMat.get(0, 0, mData)
+                          val ratioCF = (fineSize.width / coarseSize.width).toFloat()
+                          mData[2] *= ratioCF
+                          mData[5] *= ratioCF
+                          warpMat.put(0, 0, mData)
+
+                          val ccFine = Video.findTransformECC(refFine, curFine, warpMat, Video.MOTION_AFFINE, criteriaFine)
+                          if (ccFine > minCorrFine) {
+                              warpMat.get(0, 0, mData)
+                              val ratioFull = (refW.toDouble() / fineSize.width).toFloat()
+                              mData[2] *= ratioFull
+                              mData[5] *= ratioFull
+                              val det = mData[0] * mData[4] - mData[1] * mData[3]
+                              if (det in 0.90f..1.10f && abs(mData[2]) < refW * 0.14f && abs(mData[5]) < refH * 0.14f) {
+                                  warpMat.put(0, 0, mData)
+                                  eccOk = true
+                              }
+                          }
+                      }
+                  } catch (_: Exception) {
+                      eccOk = false
+                  }
+                  curCoarse.release()
+                  curFine.release()
+
+                  val aligned = if (eccOk) {
+                      val dst = Mat()
+                      Imgproc.warpAffine(
+                          curBgr,
+                          dst,
+                          warpMat,
+                          Size(refW.toDouble(), refH.toDouble()),
+                          Imgproc.INTER_LANCZOS4 + Imgproc.WARP_INVERSE_MAP,
+                          Core.BORDER_REPLICATE,
+                          Scalar(0.0, 0.0, 0.0)
+                      )
+                      dst
+                  } else {
+                      null
+                  }
+
+                  warpMat.release()
+                  if (curBgr !== curRaw) curBgr.release()
+                  return aligned
+              }
+
+              // Engine 1: Lucky Frame Anchor + Sub-Pixel Pyramid ECC (0.05px) + Lanczos4 Fusion
               private fun alignAndFuseSubPixel(frames: List<Mat>): Pair<Mat, Int> {
                   if (frames.size == 1) return Pair(frames[0], 1)
 
-                  // Pick the sharpest frame as our anchor (eliminates shutter-press shake)
                   val scores = frames.map { measureCenterSharpness(it) }
                   var bestIdx = 0
                   for (i in 1 until scores.size) {
@@ -393,7 +519,6 @@ jobs:
                   val refW = refBgr.cols()
                   val refH = refBgr.rows()
 
-                  // Build 2-level grayscale pyramids for sub-pixel ECC registration
                   val coarseScale = min(1.0, 360.0 / max(refW, refH))
                   val fineScale = min(1.0, 900.0 / max(refW, refH))
                   val coarseSize = Size((refW * coarseScale).roundToInt().toDouble(), (refH * coarseScale).roundToInt().toDouble())
@@ -409,12 +534,8 @@ jobs:
 
                   val accum = Mat()
                   refBgr.convertTo(accum, CvType.CV_32FC3)
-                  // Anchor frame gets weight 1.25 so sharp anchor edges stay dominant
-                  Core.multiply(accum, Scalar(1.25, 1.25, 1.25), accum)
-                  val weightSum = Mat(refBgr.size(), CvType.CV_32FC1, Scalar(1.25))
-
-                  val criteriaCoarse = TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 28, 1e-3)
-                  val criteriaFine = TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 24, 1e-4)
+                  Core.multiply(accum, Scalar(1.30, 1.30, 1.30), accum)
+                  val weightSum = Mat(refBgr.size(), CvType.CV_32FC1, Scalar(1.30))
 
                   var mergedCount = 1
 
@@ -422,86 +543,24 @@ jobs:
                       if (i == bestIdx) continue
                       val curRaw = frames[i]
 
-                      // Skip heavily shaken/blurry burst frames (Lucky Imaging gate)
-                      if (refSharpness > 10.0 && scores[i] < refSharpness * 0.62) {
+                      if (refSharpness > 10.0 && scores[i] < refSharpness * 0.65) {
                           curRaw.release()
                           continue
                       }
 
-                      val curBgr = if (curRaw.cols() != refW || curRaw.rows() != refH) {
-                          val tmp = Mat()
-                          Imgproc.resize(curRaw, tmp, refBgr.size(), 0.0, 0.0, Imgproc.INTER_CUBIC)
-                          curRaw.release()
-                          tmp
-                      } else {
-                          curRaw
-                      }
+                      val alignedBgr = alignSingleToRefEcc(refCoarse, refFine, refW, refH, coarseSize, fineSize, curRaw, minCorrFine = 0.84)
+                      curRaw.release()
 
-                      val curGrayFull = Mat()
-                      Imgproc.cvtColor(curBgr, curGrayFull, Imgproc.COLOR_BGR2GRAY)
-                      val curCoarse = Mat()
-                      val curFine = Mat()
-                      Imgproc.resize(curGrayFull, curCoarse, coarseSize, 0.0, 0.0, Imgproc.INTER_AREA)
-                      Imgproc.resize(curGrayFull, curFine, fineSize, 0.0, 0.0, Imgproc.INTER_AREA)
-                      curGrayFull.release()
-
-                      val warpMat = Mat.eye(2, 3, CvType.CV_32FC1)
-                      var eccOk = false
-                      try {
-                          // Level 1: Coarse Euclidean alignment
-                          val ccCoarse = Video.findTransformECC(refCoarse, curCoarse, warpMat, Video.MOTION_EUCLIDEAN, criteriaCoarse)
-                          if (ccCoarse > 0.78) {
-                              // Promote translation from coarse -> fine scale
-                              val mData = FloatArray(6)
-                              warpMat.get(0, 0, mData)
-                              val ratioCF = (fineSize.width / coarseSize.width).toFloat()
-                              mData[2] *= ratioCF
-                              mData[5] *= ratioCF
-                              warpMat.put(0, 0, mData)
-
-                              // Level 2: Fine Sub-Pixel Affine refinement
-                              val ccFine = Video.findTransformECC(refFine, curFine, warpMat, Video.MOTION_AFFINE, criteriaFine)
-                              if (ccFine > 0.84) {
-                                  warpMat.get(0, 0, mData)
-                                  val ratioFull = (refW.toDouble() / fineSize.width).toFloat()
-                                  mData[2] *= ratioFull
-                                  mData[5] *= ratioFull
-                                  val det = mData[0] * mData[4] - mData[1] * mData[3]
-                                  if (det in 0.90f..1.10f && abs(mData[2]) < refW * 0.12f && abs(mData[5]) < refH * 0.12f) {
-                                      warpMat.put(0, 0, mData)
-                                      eccOk = true
-                                  }
-                              }
-                          }
-                      } catch (_: Exception) {
-                          eccOk = false
-                      }
-                      curCoarse.release()
-                      curFine.release()
-
-                      if (eccOk) {
-                          val alignedBgr = Mat()
-                          // Lanczos4 + WARP_INVERSE_MAP preserves razor-sharp sub-pixel detail
-                          Imgproc.warpAffine(
-                              curBgr,
-                              alignedBgr,
-                              warpMat,
-                              refBgr.size(),
-                              Imgproc.INTER_LANCZOS4 + Imgproc.WARP_INVERSE_MAP,
-                              Core.BORDER_REPLICATE,
-                              Scalar(0.0, 0.0, 0.0)
-                          )
-
-                          // Tight ghost-rejection mask (prevents micro-shift blur on edges)
+                      if (alignedBgr != null) {
                           val diffBgr = Mat()
                           Core.absdiff(refBgr, alignedBgr, diffBgr)
                           val diffGray = Mat()
                           Imgproc.cvtColor(diffBgr, diffGray, Imgproc.COLOR_BGR2GRAY)
                           diffBgr.release()
-                          Imgproc.GaussianBlur(diffGray, diffGray, Size(0.0, 0.0), 1.6)
+                          Imgproc.GaussianBlur(diffGray, diffGray, Size(0.0, 0.0), 1.5)
 
                           val wMat = Mat()
-                          diffGray.convertTo(wMat, CvType.CV_32FC1, -1.0 / 18.0, 1.0)
+                          diffGray.convertTo(wMat, CvType.CV_32FC1, -1.0 / 16.0, 1.0)
                           diffGray.release()
                           clampFloatMat(wMat, 0.0, 1.0)
 
@@ -523,8 +582,6 @@ jobs:
                           wMat.release()
                           mergedCount++
                       }
-                      warpMat.release()
-                      curBgr.release()
                   }
 
                   refCoarse.release()
@@ -543,7 +600,83 @@ jobs:
                   return Pair(mergedBgr, mergedCount)
               }
 
-              // Engine 2: Local Dark-Channel Dehaze (clears localized sun flare & telephoto haze without crushing shadows)
+              // Engine 2: Real Hardware Exposure-Bracketed Mertens Laplacian Pyramid HDR
+              private fun fusePhysicalOrSyntheticHdr(
+                  baseBgr: Mat,
+                  underMat: Mat?,
+                  overMat: Mat?
+              ): Pair<Mat, Int> {
+                  val w = baseBgr.cols()
+                  val h = baseBgr.rows()
+                  var physAligned = 0
+
+                  var alignedUnder: Mat? = null
+                  var alignedOver: Mat? = null
+
+                  if (underMat != null || overMat != null) {
+                      val coarseScale = min(1.0, 360.0 / max(w, h))
+                      val fineScale = min(1.0, 820.0 / max(w, h))
+                      val coarseSize = Size((w * coarseScale).roundToInt().toDouble(), (h * coarseScale).roundToInt().toDouble())
+                      val fineSize = Size((w * fineScale).roundToInt().toDouble(), (h * fineScale).roundToInt().toDouble())
+
+                      val refGray = Mat()
+                      Imgproc.cvtColor(baseBgr, refGray, Imgproc.COLOR_BGR2GRAY)
+                      val refCoarse = Mat()
+                      val refFine = Mat()
+                      Imgproc.resize(refGray, refCoarse, coarseSize, 0.0, 0.0, Imgproc.INTER_AREA)
+                      Imgproc.resize(refGray, refFine, fineSize, 0.0, 0.0, Imgproc.INTER_AREA)
+                      refGray.release()
+
+                      // ECC is invariant to linear illumination changes -> ideal for EV-bracketed HDR alignment
+                      if (underMat != null) {
+                          alignedUnder = alignSingleToRefEcc(refCoarse, refFine, w, h, coarseSize, fineSize, underMat, minCorrFine = 0.76)
+                          underMat.release()
+                          if (alignedUnder != null) physAligned++
+                      }
+                      if (overMat != null) {
+                          alignedOver = alignSingleToRefEcc(refCoarse, refFine, w, h, coarseSize, fineSize, overMat, minCorrFine = 0.76)
+                          overMat.release()
+                          if (alignedOver != null) physAligned++
+                      }
+                      refCoarse.release()
+                      refFine.release()
+                  }
+
+                  val underUse = alignedUnder ?: run {
+                      val lut = buildGammaLut(1.42)
+                      val dst = Mat()
+                      Core.LUT(baseBgr, lut, dst)
+                      lut.release()
+                      dst
+                  }
+                  val overUse = alignedOver ?: run {
+                      val lut = buildGammaLut(0.70)
+                      val dst = Mat()
+                      Core.LUT(baseBgr, lut, dst)
+                      lut.release()
+                      dst
+                  }
+
+                  val mertens = Photo.createMergeMertens(1.0f, 1.0f, 0.25f)
+                  val hdrFloat = Mat()
+                  mertens.process(listOf(underUse, baseBgr, overUse), hdrFloat)
+                  underUse.release()
+                  overUse.release()
+
+                  clampFloatMat(hdrFloat, 0.0, 1.0)
+                  val fusedU8 = Mat()
+                  hdrFloat.convertTo(fusedU8, CvType.CV_8UC3, 255.0)
+                  hdrFloat.release()
+
+                  // Keep higher physical HDR blend (78%) when real bracketed frames aligned; 58% if synthetic
+                  val hdrWeight = if (physAligned > 0) 0.78 else 0.58
+                  val out = Mat()
+                  Core.addWeighted(fusedU8, hdrWeight, baseBgr, 1.0 - hdrWeight, 0.0, out)
+                  fusedU8.release()
+                  return Pair(out, physAligned)
+              }
+
+              // Engine 3: Local Dark-Channel Dehaze
               private fun applyLocalDarkChannelDehaze(inputBgr: Mat, zoomRatio: Float): Mat {
                   val w = inputBgr.cols()
                   val h = inputBgr.rows()
@@ -565,7 +698,6 @@ jobs:
                   minBG.release()
                   ch.forEach { it.release() }
 
-                  // Local dark channel via morphological erosion + wide Gaussian smoothing (zero halos)
                   val patch = max(7, (min(sw, sh) / 22) or 1)
                   val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(patch.toDouble(), patch.toDouble()))
                   val eroded = Mat()
@@ -578,13 +710,12 @@ jobs:
                   eroded.release()
                   Imgproc.GaussianBlur(darkF, darkF, Size(0.0, 0.0), 16.0)
 
-                  // Transmission t(x) = clamp(1 - omega * dark / A, tMin, 1.0)
-                  val omega = if (zoomRatio >= 2.5f) 0.56 else 0.38
+                  val omega = if (zoomRatio >= 2.5f) 0.58 else 0.36
                   val airlight = 238.0
                   val tSmall = Mat()
                   darkF.convertTo(tSmall, CvType.CV_32FC1, -omega / airlight, 1.0)
                   darkF.release()
-                  clampFloatMat(tSmall, 0.62, 1.0)
+                  clampFloatMat(tSmall, 0.60, 1.0)
 
                   val tFull = Mat()
                   Imgproc.resize(tSmall, tFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
@@ -594,7 +725,6 @@ jobs:
                   Core.merge(listOf(tFull, tFull, tFull), t3)
                   tFull.release()
 
-                  // J = (I - A) / t + A
                   val imgF = Mat()
                   inputBgr.convertTo(imgF, CvType.CV_32FC3)
                   Core.subtract(imgF, Scalar(airlight, airlight, airlight), imgF)
@@ -608,57 +738,25 @@ jobs:
                   return out
               }
 
-              // Engine 3: Chroma-Only Denoise + Damped Richardson-Lucy Optical Deconvolution + Balanced HDR
-              private fun applyOpticalSuperResIsp(inputBgr: Mat, zoomRatio: Float, enableHdr: Boolean): Mat {
-                  // A. Balanced Multi-Scale Mertens HDR (blended at 55% to keep punchy micro-contrast)
-                  val hdrBgr = if (enableHdr) {
-                      val underLut = buildGammaLut(1.42)
-                      val overLut = buildGammaLut(0.70)
-                      val underBgr = Mat()
-                      val overBgr = Mat()
-                      Core.LUT(inputBgr, underLut, underBgr)
-                      Core.LUT(inputBgr, overLut, overBgr)
-                      underLut.release()
-                      overLut.release()
+              // Engine 4: Resolution-Adaptive Damped Richardson-Lucy Optical Deconvolution + Dual-Scale Acutance
+              private fun applyAdaptiveSuperResIsp(inputBgr: Mat, zoomRatio: Float): Mat {
+                  val resScale = (max(inputBgr.cols(), inputBgr.rows()) / 3000.0).coerceIn(0.65, 1.35)
 
-                      val mertens = Photo.createMergeMertens(1.0f, 1.0f, 0.22f)
-                      val hdrFloat = Mat()
-                      mertens.process(listOf(underBgr, inputBgr, overBgr), hdrFloat)
-                      underBgr.release()
-                      overBgr.release()
-
-                      clampFloatMat(hdrFloat, 0.0, 1.0)
-                      val fusedU8 = Mat()
-                      hdrFloat.convertTo(fusedU8, CvType.CV_8UC3, 255.0)
-                      hdrFloat.release()
-
-                      val blended = Mat()
-                      Core.addWeighted(fusedU8, 0.58, inputBgr, 0.42, 0.0, blended)
-                      fusedU8.release()
-                      blended
-                  } else {
-                      inputBgr.clone()
-                  }
-
-                  // B. Convert to Lab: clean Chroma noise while keeping 100% of Luminance detail
                   val lab = Mat()
-                  Imgproc.cvtColor(hdrBgr, lab, Imgproc.COLOR_BGR2Lab)
-                  hdrBgr.release()
+                  Imgproc.cvtColor(inputBgr, lab, Imgproc.COLOR_BGR2Lab)
                   val ch = ArrayList<Mat>(3)
                   Core.split(lab, ch)
 
-                  // Chroma-only denoise kills color speckles on grass & paint with zero sharpness loss
-                  val chromaSig = if (zoomRatio >= 3.0f) 2.2 else 1.4
+                  // Chroma-only denoise cleans color speckles with zero edge loss
+                  val chromaSig = if (zoomRatio >= 3.0f) 2.4 else 1.4
                   Imgproc.GaussianBlur(ch[1], ch[1], Size(0.0, 0.0), chromaSig)
                   Imgproc.GaussianBlur(ch[2], ch[2], Size(0.0, 0.0), chromaSig)
 
-                  // C. Damped Richardson-Lucy Optical Deconvolution on L channel
-                  // Mathematically inverts 4x digital zoom PSF blur to restore crisp license plates, rims & foliage
                   val lObs = Mat()
                   ch[0].convertTo(lObs, CvType.CV_32FC1, 1.0 / 255.0)
                   Core.add(lObs, Scalar(0.02), lObs)
 
-                  // Compute edge-confidence mask so flat sky/paint stays silky while real edges get full deconvolution
+                  // Edge-confidence mask keeps sky/paint noise-free while sharpening real optical structure
                   val gx = Mat()
                   val gy = Mat()
                   Imgproc.Sobel(lObs, gx, CvType.CV_32F, 1, 0, 3)
@@ -667,22 +765,22 @@ jobs:
                   Core.magnitude(gx, gy, gradMag)
                   gx.release()
                   gy.release()
-                  Imgproc.GaussianBlur(gradMag, gradMag, Size(0.0, 0.0), 1.2)
-                  // Ramp confidence from 0 (flat noise) to 1 (real edges)
+                  Imgproc.GaussianBlur(gradMag, gradMag, Size(0.0, 0.0), 1.3 * resScale)
+
                   val edgeConf = Mat()
-                  gradMag.convertTo(edgeConf, CvType.CV_32FC1, 1.0 / 0.065, -0.015 / 0.065)
+                  gradMag.convertTo(edgeConf, CvType.CV_32FC1, 1.0 / 0.055, -0.012 / 0.055)
                   gradMag.release()
                   clampFloatMat(edgeConf, 0.0, 1.0)
 
                   val psfSigma = when {
-                      zoomRatio >= 3.5f -> 1.32
-                      zoomRatio >= 2.5f -> 1.08
-                      zoomRatio >= 1.8f -> 0.85
-                      else -> 0.65
+                      zoomRatio >= 3.5f -> 1.62 * resScale
+                      zoomRatio >= 2.5f -> 1.28 * resScale
+                      zoomRatio >= 1.8f -> 0.98 * resScale
+                      else -> 0.70 * resScale
                   }
                   val iterations = when {
-                      zoomRatio >= 3.5f -> 6
-                      zoomRatio >= 2.5f -> 4
+                      zoomRatio >= 3.5f -> 7
+                      zoomRatio >= 2.5f -> 5
                       zoomRatio >= 1.8f -> 3
                       else -> 2
                   }
@@ -697,15 +795,39 @@ jobs:
                       Core.add(blurred, Scalar(1e-4), blurred)
                       Core.divide(lObs, blurred, ratio)
                       Imgproc.GaussianBlur(ratio, corr, Size(0.0, 0.0), psfSigma)
-                      // Asymmetric clamp stops white halo overshoot while letting dark lines tighten crisply
-                      clampFloatMat(corr, 0.78, 1.22)
+                      clampFloatMat(corr, 0.74, 1.25)
                       Core.multiply(lEst, corr, lEst)
                   }
                   blurred.release()
                   ratio.release()
                   corr.release()
 
-                  // Blend deconvolved L with smooth base L using edgeConf: crisp edges + noise-free surfaces!
+                  // Dual-scale micro-detail + structure clarity inside Float Luma space
+                  val lMicroBlur = Mat()
+                  val lStructBlur = Mat()
+                  Imgproc.GaussianBlur(lEst, lMicroBlur, Size(0.0, 0.0), 0.75 * resScale)
+                  Imgproc.GaussianBlur(lEst, lStructBlur, Size(0.0, 0.0), 2.1 * resScale)
+
+                  val microDetail = Mat()
+                  val structDetail = Mat()
+                  Core.subtract(lEst, lMicroBlur, microDetail)
+                  Core.subtract(lMicroBlur, lStructBlur, structDetail)
+                  lMicroBlur.release()
+                  lStructBlur.release()
+
+                  val microGain = if (zoomRatio >= 3.0f) 0.52 else 0.28
+                  val structGain = if (zoomRatio >= 3.0f) 0.32 else 0.18
+                  Core.multiply(microDetail, Scalar(microGain), microDetail)
+                  Core.multiply(structDetail, Scalar(structGain), structDetail)
+                  clampFloatMat(microDetail, -0.09, 0.08)
+                  clampFloatMat(structDetail, -0.07, 0.07)
+
+                  Core.add(lEst, microDetail, lEst)
+                  Core.add(lEst, structDetail, lEst)
+                  microDetail.release()
+                  structDetail.release()
+
+                  // Gate sharpened estimate by edgeConf so flat areas stay silky smooth
                   val invEdge = Mat()
                   edgeConf.convertTo(invEdge, CvType.CV_32FC1, -1.0, 1.0)
                   val deconvPart = Mat()
@@ -725,34 +847,20 @@ jobs:
                   Core.subtract(lMergedF, Scalar(0.02), lMergedF)
                   clampFloatMat(lMergedF, 0.0, 1.0)
 
-                  val lDeconvU8 = Mat()
-                  lMergedF.convertTo(lDeconvU8, CvType.CV_8UC1, 255.0)
+                  val lU8 = Mat()
+                  lMergedF.convertTo(lU8, CvType.CV_8UC1, 255.0)
                   lMergedF.release()
 
-                  // D. Subtle local clarity + fine optical acutance finishing pass
                   val lClahe = Mat()
-                  val clahe = Imgproc.createCLAHE(1.35, Size(8.0, 8.0))
-                  clahe.apply(lDeconvU8, lClahe)
-                  val lClear = Mat()
-                  Core.addWeighted(lClahe, 0.22, lDeconvU8, 0.78, 0.0, lClear)
-                  lClahe.release()
-                  lDeconvU8.release()
-
-                  val fineAmt = if (zoomRatio >= 3.0f) 0.42 else 0.24
-                  val lFineBlur = Mat()
-                  Imgproc.GaussianBlur(lClear, lFineBlur, Size(0.0, 0.0), 0.85)
+                  val clahe = Imgproc.createCLAHE(1.30, Size(8.0, 8.0))
+                  clahe.apply(lU8, lClahe)
                   val lFinal = Mat()
-                  Core.addWeighted(lClear, 1.0 + fineAmt, lFineBlur, -fineAmt, 0.0, lFinal)
-                  lFineBlur.release()
-                  lClear.release()
+                  Core.addWeighted(lClahe, 0.20, lU8, 0.80, 0.0, lFinal)
+                  lClahe.release()
+                  lU8.release()
 
                   ch[0].release()
                   ch[0] = lFinal
-
-                  // Natural flagship color richness
-                  ch[1].convertTo(ch[1], -1, 1.08, -128.0 * 0.08)
-                  ch[2].convertTo(ch[2], -1, 1.08, -128.0 * 0.08)
-
                   Core.merge(ch, lab)
                   ch.forEach { it.release() }
 
@@ -760,6 +868,96 @@ jobs:
                   Imgproc.cvtColor(lab, outBgr, Imgproc.COLOR_Lab2BGR)
                   lab.release()
                   return outBgr
+              }
+
+              // Engine 5: Luxury Flagship Color Grading Profiles
+              private fun applyColorProfile(inputBgr: Mat, profile: ColorProfile): Mat {
+                  when (profile) {
+                      ColorProfile.NATURAL -> {
+                          val lab = Mat()
+                          Imgproc.cvtColor(inputBgr, lab, Imgproc.COLOR_BGR2Lab)
+                          val ch = ArrayList<Mat>(3)
+                          Core.split(lab, ch)
+                          ch[1].convertTo(ch[1], -1, 1.06, -128.0 * 0.06)
+                          ch[2].convertTo(ch[2], -1, 1.06, -128.0 * 0.06)
+                          Core.merge(ch, lab)
+                          ch.forEach { it.release() }
+                          val out = Mat()
+                          Imgproc.cvtColor(lab, out, Imgproc.COLOR_Lab2BGR)
+                          lab.release()
+                          return out
+                      }
+                      ColorProfile.LEICA -> {
+                          // Deep S-curve micro-contrast, punchy shadows, rich classic chroma
+                          val lab = Mat()
+                          Imgproc.cvtColor(inputBgr, lab, Imgproc.COLOR_BGR2Lab)
+                          val ch = ArrayList<Mat>(3)
+                          Core.split(lab, ch)
+                          val sLut = buildSCurveLut(strength = 0.22, shadowLift = 0.0, highlightPull = 0.0)
+                          Core.LUT(ch[0], sLut, ch[0])
+                          sLut.release()
+                          ch[1].convertTo(ch[1], -1, 1.18, -128.0 * 0.18)
+                          ch[2].convertTo(ch[2], -1, 1.16, -128.0 * 0.16)
+                          Core.merge(ch, lab)
+                          ch.forEach { it.release() }
+                          val out = Mat()
+                          Imgproc.cvtColor(lab, out, Imgproc.COLOR_Lab2BGR)
+                          lab.release()
+                          return out
+                      }
+                      ColorProfile.FILM -> {
+                          // Warm champagne highlights, subtle cool/lifted matte shadows (Kodak/Cine feel)
+                          val ch = ArrayList<Mat>(3)
+                          Core.split(inputBgr, ch) // B, G, R
+                          val bLut = buildChannelCurveLut(lift = 8.0, gain = 0.93, midShift = -3.0)
+                          val gLut = buildChannelCurveLut(lift = 5.0, gain = 0.98, midShift = 1.0)
+                          val rLut = buildChannelCurveLut(lift = 4.0, gain = 1.04, midShift = 4.0)
+                          Core.LUT(ch[0], bLut, ch[0])
+                          Core.LUT(ch[1], gLut, ch[1])
+                          Core.LUT(ch[2], rLut, ch[2])
+                          bLut.release(); gLut.release(); rLut.release()
+                          val out = Mat()
+                          Core.merge(ch, out)
+                          ch.forEach { it.release() }
+                          return out
+                      }
+                      ColorProfile.MONO -> {
+                          // Leica Monochrom Silver Gelatin high-contrast B&W
+                          val gray = Mat()
+                          Imgproc.cvtColor(inputBgr, gray, Imgproc.COLOR_BGR2GRAY)
+                          val sLut = buildSCurveLut(strength = 0.30, shadowLift = 0.0, highlightPull = 0.0)
+                          Core.LUT(gray, sLut, gray)
+                          sLut.release()
+                          val out = Mat()
+                          Imgproc.cvtColor(gray, out, Imgproc.COLOR_GRAY2BGR)
+                          gray.release()
+                          return out
+                      }
+                  }
+              }
+
+              private fun buildSCurveLut(strength: Double, shadowLift: Double, highlightPull: Double): Mat {
+                  val bytes = ByteArray(256) { i ->
+                      val t = i / 255.0
+                      val s = t + strength * (t * (1.0 - t) * (2.0 * t - 1.0))
+                      val v = (shadowLift + s * (1.0 - shadowLift - highlightPull)) * 255.0
+                      v.coerceIn(0.0, 255.0).roundToInt().toByte()
+                  }
+                  val lut = Mat(1, 256, CvType.CV_8UC1)
+                  lut.put(0, 0, bytes)
+                  return lut
+              }
+
+              private fun buildChannelCurveLut(lift: Double, gain: Double, midShift: Double): Mat {
+                  val bytes = ByteArray(256) { i ->
+                      val t = i / 255.0
+                      val bell = 4.0 * t * (1.0 - t)
+                      val v = lift + i * gain + midShift * bell
+                      v.coerceIn(0.0, 255.0).roundToInt().toByte()
+                  }
+                  val lut = Mat(1, 256, CvType.CV_8UC1)
+                  lut.put(0, 0, bytes)
+                  return lut
               }
 
               private fun clampFloatMat(m: Mat, low: Double, high: Double) {
@@ -778,7 +976,7 @@ jobs:
                   return lut
               }
 
-              // Engine 4: AI Subject Segmentation + Ground-Plane Optical Depth + 5-Layer Linear-Light Bokeh
+              // Engine 6: AI Subject Segmentation + Ground-Plane Optical Depth + 5-Layer Linear-Light Bokeh
               private suspend fun applyOpticalDepthBokeh(
                   sharpBgr: Mat,
                   fStop: Float,
@@ -1042,6 +1240,7 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
+          import android.graphics.Bitmap
           import android.hardware.Sensor
           import android.hardware.SensorEvent
           import android.hardware.SensorEventListener
@@ -1051,13 +1250,16 @@ jobs:
           import android.net.Uri
           import android.os.Bundle
           import android.provider.MediaStore
+          import android.util.Range
           import android.widget.Toast
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.rememberLauncherForActivityResult
           import androidx.activity.compose.setContent
           import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.camera.camera2.interop.Camera2CameraControl
           import androidx.camera.camera2.interop.Camera2CameraInfo
           import androidx.camera.camera2.interop.Camera2Interop
+          import androidx.camera.camera2.interop.CaptureRequestOptions
           import androidx.camera.core.Camera
           import androidx.camera.core.CameraSelector
           import androidx.camera.core.FocusMeteringAction
@@ -1077,16 +1279,24 @@ jobs:
           import androidx.camera.video.VideoRecordEvent
           import androidx.camera.view.PreviewView
           import androidx.compose.foundation.Canvas
+          import androidx.compose.foundation.Image
           import androidx.compose.foundation.background
           import androidx.compose.foundation.border
           import androidx.compose.foundation.clickable
           import androidx.compose.foundation.gestures.detectHorizontalDragGestures
           import androidx.compose.foundation.gestures.detectTapGestures
+          import androidx.compose.foundation.gestures.detectTransformGestures
           import androidx.compose.foundation.layout.*
           import androidx.compose.foundation.shape.CircleShape
           import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.material.icons.Icons
           import androidx.compose.material.icons.filled.Cameraswitch
+          import androidx.compose.material.icons.filled.FlashAuto
+          import androidx.compose.material.icons.filled.FlashOff
+          import androidx.compose.material.icons.filled.FlashOn
+          import androidx.compose.material.icons.filled.GridOff
+          import androidx.compose.material.icons.filled.GridOn
+          import androidx.compose.material.icons.filled.Lock
           import androidx.compose.material.icons.filled.Mic
           import androidx.compose.material.icons.filled.MicOff
           import androidx.compose.material.icons.filled.PhotoLibrary
@@ -1099,8 +1309,10 @@ jobs:
           import androidx.compose.ui.geometry.Offset
           import androidx.compose.ui.graphics.Brush
           import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.asImageBitmap
           import androidx.compose.ui.graphics.drawscope.Stroke
           import androidx.compose.ui.input.pointer.pointerInput
+          import androidx.compose.ui.layout.ContentScale
           import androidx.compose.ui.platform.LocalContext
           import androidx.compose.ui.platform.LocalLifecycleOwner
           import androidx.compose.ui.text.font.FontFamily
@@ -1115,6 +1327,7 @@ jobs:
           import kotlinx.coroutines.launch
           import kotlinx.coroutines.suspendCancellableCoroutine
           import kotlinx.coroutines.withContext
+          import kotlinx.coroutines.withTimeoutOrNull
           import org.opencv.core.Mat
           import java.text.SimpleDateFormat
           import java.util.Locale
@@ -1122,6 +1335,7 @@ jobs:
           import kotlin.math.abs
           import kotlin.math.atan2
           import kotlin.math.cos
+          import kotlin.math.max
           import kotlin.math.roundToInt
           import kotlin.math.sin
 
@@ -1131,6 +1345,37 @@ jobs:
               VIDEO("VIDEO"),
               PRO("PRO")
           }
+
+          enum class ProTab(val label: String) {
+              EV("EV"),
+              ISO("ISO"),
+              SHUTTER("SS"),
+              WB("WB")
+          }
+
+          enum class WbPreset(val label: String, val awbMode: Int) {
+              AUTO("AUTO", CaptureRequest.CONTROL_AWB_MODE_AUTO),
+              DAY("DAY", CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT),
+              CLOUDY("CLOUD", CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT),
+              WARM("WARM", CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT),
+              SHADE("SHADE", CaptureRequest.CONTROL_AWB_MODE_SHADE)
+          }
+
+          private val ShutterSpeedList = listOf(
+              Pair("1/4000", 250_000L),
+              Pair("1/2000", 500_000L),
+              Pair("1/1000", 1_000_000L),
+              Pair("1/500", 2_000_000L),
+              Pair("1/250", 4_000_000L),
+              Pair("1/125", 8_000_000L),
+              Pair("1/60", 16_666_666L),
+              Pair("1/30", 33_333_333L),
+              Pair("1/15", 66_666_666L),
+              Pair("1/8", 125_000_000L),
+              Pair("1/4", 250_000_000L)
+          )
+
+          private val IsoSteps = listOf(50, 100, 200, 400, 800, 1600, 3200)
 
           private val ObsidianBlack = Color(0xFF0B0B0D)
           private val CharcoalGlass = Color(0xCC161619)
@@ -1197,11 +1442,22 @@ jobs:
               }
           }
 
+          private suspend fun setEvAndAwait(context: Context, camera: Camera, index: Int) {
+              withTimeoutOrNull(450L) {
+                  suspendCancellableCoroutine<Unit> { cont ->
+                      val future = camera.cameraControl.setExposureCompensationIndex(index)
+                      future.addListener({
+                          if (cont.isActive) cont.resume(Unit)
+                      }, ContextCompat.getMainExecutor(context))
+                  }
+              }
+          }
+
           private suspend fun captureSingleMatFrame(
               context: Context,
               imageCapture: ImageCapture
           ): Mat? {
-              val rawPair = suspendCancellableCoroutine<Pair<android.graphics.Bitmap, Int>?> { cont ->
+              val rawPair = suspendCancellableCoroutine<Pair<Bitmap, Int>?> { cont ->
                   imageCapture.takePicture(
                       ContextCompat.getMainExecutor(context),
                       object : ImageCapture.OnImageCapturedCallback() {
@@ -1232,26 +1488,44 @@ jobs:
 
               var currentMode by remember { mutableStateOf(CameraMode.PORTRAIT_ZOOM) }
               var selectedZoom by remember { mutableFloatStateOf(4f) }
+              var maxZoomSupported by remember { mutableFloatStateOf(10f) }
               var fStop by remember { mutableFloatStateOf(2.4f) }
-              var evIndex by remember { mutableIntStateOf(0) }
+              var colorProfile by remember { mutableStateOf(ColorProfile.NATURAL) }
+
               var isSuperResEnabled by remember { mutableStateOf(true) }
               var isHdrEnabled by remember { mutableStateOf(true) }
+              var showGrid by remember { mutableStateOf(false) }
+              var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
+              var isTorchOn by remember { mutableStateOf(false) }
               var isMicEnabled by remember { mutableStateOf(true) }
               var isBackCamera by remember { mutableStateOf(true) }
+
+              // Pro Mode Manual Controls
+              var activeProTab by remember { mutableStateOf(ProTab.EV) }
+              var evIndex by remember { mutableIntStateOf(0) }
+              var isManualExposure by remember { mutableStateOf(false) }
+              var isoIdx by remember { mutableIntStateOf(2) } // ISO 200
+              var shutterIdx by remember { mutableIntStateOf(5) } // 1/125s
+              var wbPreset by remember { mutableStateOf(WbPreset.AUTO) }
+
+              // Video FPS state
+              var supports60Fps by remember { mutableStateOf(false) }
+              var prefer60Fps by remember { mutableStateOf(true) }
 
               var isCapturingBurst by remember { mutableStateOf(false) }
               var burstProgressText by remember { mutableStateOf("") }
               var bgProcessingCount by remember { mutableIntStateOf(0) }
               var lastSavedUri by remember { mutableStateOf<Uri?>(null) }
+              var lastThumbBmp by remember { mutableStateOf<Bitmap?>(null) }
 
               var isRecording by remember { mutableStateOf(false) }
               var recordSeconds by remember { mutableIntStateOf(0) }
-              var videoBadgeText by remember { mutableStateOf("4K 60fps") }
               var tiltDegrees by remember { mutableFloatStateOf(0f) }
 
               var focusNormX by remember { mutableFloatStateOf(0.5f) }
               var focusNormY by remember { mutableFloatStateOf(0.5f) }
               var tapIndicator by remember { mutableStateOf<Offset?>(null) }
+              var isAeAfLocked by remember { mutableStateOf(false) }
 
               var camera by remember { mutableStateOf<Camera?>(null) }
               var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
@@ -1263,9 +1537,9 @@ jobs:
                   }
               }
 
-              LaunchedEffect(tapIndicator) {
-                  if (tapIndicator != null) {
-                      delay(900)
+              LaunchedEffect(tapIndicator, isAeAfLocked) {
+                  if (tapIndicator != null && !isAeAfLocked) {
+                      delay(1000)
                       tapIndicator = null
                   }
               }
@@ -1300,6 +1574,7 @@ jobs:
                   }
               }
 
+              // Bind CameraX + Camera2Interop
               LaunchedEffect(currentMode, isBackCamera, isSuperResEnabled) {
                   val providerFuture = ProcessCameraProvider.getInstance(context)
                   val mainExecutor = ContextCompat.getMainExecutor(context)
@@ -1307,6 +1582,8 @@ jobs:
                   providerFuture.addListener({
                       val provider = providerFuture.get()
                       provider.unbindAll()
+                      isAeAfLocked = false
+                      tapIndicator = null
 
                       val selector = if (isBackCamera) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
 
@@ -1321,7 +1598,6 @@ jobs:
                           it.setSurfaceProvider(previewView.surfaceProvider)
                       }
 
-                      // Force highest native sensor resolution so 4x Super-Res gets maximum raw detail
                       val maxResSelector = ResolutionSelector.Builder()
                           .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                           .build()
@@ -1333,11 +1609,19 @@ jobs:
                       }
                       val imgBuilder = ImageCapture.Builder()
                           .setCaptureMode(captureMode)
+                          .setFlashMode(flashMode)
                           .setResolutionSelector(maxResSelector)
                       Camera2Interop.Extender(imgBuilder).apply {
                           setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-                          setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
-                          setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                          // Disable crude HAL edge sharpening during Super-Res so our Optical Deconvolution gets clean sensor pixels
+                          setCaptureRequestOption(
+                              CaptureRequest.EDGE_MODE,
+                              if (isSuperResEnabled) CaptureRequest.EDGE_MODE_OFF else CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                          )
+                          setCaptureRequestOption(
+                              CaptureRequest.NOISE_REDUCTION_MODE,
+                              if (isSuperResEnabled) CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL else CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                          )
                       }
                       val imgCap = imgBuilder.build()
 
@@ -1363,29 +1647,75 @@ jobs:
 
                           val fpsRanges = Camera2CameraInfo.from(boundCam.cameraInfo)
                               .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                          val supports60 = fpsRanges?.any { it.upper >= 60 } == true
-                          videoBadgeText = if (supports60) "4K 60fps" else "4K 30fps"
+                          supports60Fps = fpsRanges?.any { it.upper >= 60 } == true
 
-                          val maxZ = boundCam.cameraInfo.zoomState.value?.maxZoomRatio ?: 4f
-                          boundCam.cameraControl.setZoomRatio(selectedZoom.coerceAtMost(maxZ))
+                          val maxZ = (boundCam.cameraInfo.zoomState.value?.maxZoomRatio ?: 8f).coerceAtMost(10f)
+                          maxZoomSupported = maxZ
+                          boundCam.cameraControl.setZoomRatio(selectedZoom.coerceIn(1f, maxZ))
                           boundCam.cameraControl.setExposureCompensationIndex(evIndex)
+                          if (currentMode == CameraMode.VIDEO && isTorchOn) {
+                              boundCam.cameraControl.enableTorch(true)
+                          }
                       } catch (e: Exception) {
                           Toast.makeText(context, "Camera init error: ${e.message}", Toast.LENGTH_SHORT).show()
                       }
                   }, mainExecutor)
               }
 
-              LaunchedEffect(selectedZoom, camera) {
+              // Apply live Flash mode
+              LaunchedEffect(flashMode, imageCapture) {
+                  imageCapture?.flashMode = flashMode
+              }
+
+              // Apply live Torch in Video mode
+              LaunchedEffect(isTorchOn, currentMode, camera) {
                   camera?.let {
-                      val maxZ = it.cameraInfo.zoomState.value?.maxZoomRatio ?: 4f
-                      it.cameraControl.setZoomRatio(selectedZoom.coerceAtMost(maxZ))
+                      it.cameraControl.enableTorch(currentMode == CameraMode.VIDEO && isTorchOn)
                   }
               }
 
-              LaunchedEffect(evIndex, camera) {
+              // Apply live Zoom
+              LaunchedEffect(selectedZoom, camera) {
                   camera?.let {
-                      val range = it.cameraInfo.exposureState.exposureCompensationRange
-                      it.cameraControl.setExposureCompensationIndex(evIndex.coerceIn(range.lower, range.upper))
+                      val maxZ = it.cameraInfo.zoomState.value?.maxZoomRatio ?: maxZoomSupported
+                      it.cameraControl.setZoomRatio(selectedZoom.coerceIn(1f, maxZ))
+                  }
+              }
+
+              // Apply live EV (when AE is Auto)
+              LaunchedEffect(evIndex, isManualExposure, camera) {
+                  if (!isManualExposure) {
+                      camera?.let {
+                          val range = it.cameraInfo.exposureState.exposureCompensationRange
+                          it.cameraControl.setExposureCompensationIndex(evIndex.coerceIn(range.lower, range.upper))
+                      }
+                  }
+              }
+
+              // Apply live Camera2 Pro Controls (Manual ISO / Shutter / WB / Video FPS)
+              LaunchedEffect(currentMode, isManualExposure, isoIdx, shutterIdx, wbPreset, prefer60Fps, supports60Fps, camera) {
+                  val cam = camera ?: return@LaunchedEffect
+                  try {
+                      val c2Ctrl = Camera2CameraControl.from(cam.cameraControl)
+                      val builder = CaptureRequestOptions.Builder()
+                      if (currentMode == CameraMode.PRO) {
+                          builder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, wbPreset.awbMode)
+                          if (isManualExposure) {
+                              builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                              builder.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, IsoSteps[isoIdx])
+                              builder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, ShutterSpeedList[shutterIdx].second)
+                          } else {
+                              builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                          }
+                      } else if (currentMode == CameraMode.VIDEO) {
+                          val target = if (supports60Fps && prefer60Fps) 60 else 30
+                          builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(target, target))
+                      } else {
+                          builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                          builder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                      }
+                      c2Ctrl.setCaptureRequestOptions(builder.build())
+                  } catch (_: Exception) {
                   }
               }
 
@@ -1402,38 +1732,70 @@ jobs:
                       modifier = Modifier
                           .fillMaxWidth()
                           .height(58.dp)
-                          .padding(horizontal = 18.dp),
+                          .padding(horizontal = 14.dp),
                       contentAlignment = Alignment.Center
                   ) {
                       if (currentMode == CameraMode.VIDEO) {
-                          Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                              Row(
-                                  modifier = Modifier
-                                      .clip(RoundedCornerShape(20.dp))
-                                      .background(CharcoalGlass)
-                                      .border(0.8.dp, SubtleBorder, RoundedCornerShape(20.dp))
-                                      .padding(horizontal = 14.dp, vertical = 6.dp),
-                                  verticalAlignment = Alignment.CenterVertically
+                          Row(
+                              modifier = Modifier.fillMaxWidth(),
+                              horizontalArrangement = Arrangement.SpaceBetween,
+                              verticalAlignment = Alignment.CenterVertically
+                          ) {
+                              IconButton(
+                                  onClick = { isTorchOn = !isTorchOn },
+                                  modifier = Modifier.size(34.dp)
                               ) {
-                                  Text(videoBadgeText, color = ChampagneGold, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                                  Text("  |  ", color = Color.Gray, fontSize = 11.sp)
-                                  Text("OIS+EIS", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Light)
+                                  Icon(
+                                      if (isTorchOn) Icons.Default.FlashOn else Icons.Default.FlashOff,
+                                      contentDescription = "Torch",
+                                      tint = if (isTorchOn) ChampagneGold else Color.White.copy(alpha = 0.7f),
+                                      modifier = Modifier.size(18.dp)
+                                  )
                               }
-                              if (isRecording) {
-                                  Spacer(Modifier.height(4.dp))
-                                  Row(verticalAlignment = Alignment.CenterVertically) {
-                                      Box(Modifier.size(7.dp).clip(CircleShape).background(CrimsonDot))
-                                      Spacer(Modifier.width(6.dp))
-                                      val h = recordSeconds / 3600
-                                      val m = (recordSeconds % 3600) / 60
-                                      val s = recordSeconds % 60
-                                      Text(
-                                          String.format(Locale.US, "%02d:%02d:%02d", h, m, s),
-                                          color = Color.White,
-                                          fontSize = 12.sp,
-                                          fontFamily = FontFamily.Monospace
-                                      )
+
+                              Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                  Row(
+                                      modifier = Modifier
+                                          .clip(RoundedCornerShape(20.dp))
+                                          .background(CharcoalGlass)
+                                          .border(0.8.dp, SubtleBorder, RoundedCornerShape(20.dp))
+                                          .clickable(enabled = !isRecording && supports60Fps) { prefer60Fps = !prefer60Fps }
+                                          .padding(horizontal = 14.dp, vertical = 6.dp),
+                                      verticalAlignment = Alignment.CenterVertically
+                                  ) {
+                                      val fpsTxt = if (supports60Fps && prefer60Fps) "4K 60fps" else "4K 30fps"
+                                      Text(fpsTxt, color = ChampagneGold, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                      Text("  |  ", color = Color.Gray, fontSize = 11.sp)
+                                      Text("OIS+EIS", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Light)
                                   }
+                                  if (isRecording) {
+                                      Spacer(Modifier.height(3.dp))
+                                      Row(verticalAlignment = Alignment.CenterVertically) {
+                                          Box(Modifier.size(7.dp).clip(CircleShape).background(CrimsonDot))
+                                          Spacer(Modifier.width(6.dp))
+                                          val h = recordSeconds / 3600
+                                          val m = (recordSeconds % 3600) / 60
+                                          val s = recordSeconds % 60
+                                          Text(
+                                              String.format(Locale.US, "%02d:%02d:%02d", h, m, s),
+                                              color = Color.White,
+                                              fontSize = 11.sp,
+                                              fontFamily = FontFamily.Monospace
+                                          )
+                                      }
+                                  }
+                              }
+
+                              IconButton(
+                                  onClick = { showGrid = !showGrid },
+                                  modifier = Modifier.size(34.dp)
+                              ) {
+                                  Icon(
+                                      if (showGrid) Icons.Default.GridOn else Icons.Default.GridOff,
+                                      contentDescription = "Grid",
+                                      tint = if (showGrid) ChampagneGold else Color.White.copy(alpha = 0.7f),
+                                      modifier = Modifier.size(18.dp)
+                                  )
                               }
                           }
                       } else {
@@ -1442,20 +1804,56 @@ jobs:
                               horizontalArrangement = Arrangement.SpaceBetween,
                               verticalAlignment = Alignment.CenterVertically
                           ) {
-                              Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                              Row(
+                                  horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                  verticalAlignment = Alignment.CenterVertically
+                              ) {
                                   StatusChip(
-                                      text = if (isSuperResEnabled) "SR 5F" else "1F FAST",
+                                      text = if (isSuperResEnabled) "SR 5F" else "1F",
                                       isGold = isSuperResEnabled,
                                       onClick = { if (!isCapturingBurst) isSuperResEnabled = !isSuperResEnabled }
                                   )
                                   StatusChip(
-                                      text = if (isHdrEnabled) "HDR+" else "HDR OFF",
+                                      text = if (isHdrEnabled) "HDR+" else "HDR",
                                       isGold = isHdrEnabled,
                                       onClick = { if (!isCapturingBurst) isHdrEnabled = !isHdrEnabled }
                                   )
-                                  StatusChip(text = "OIS")
+                                  IconButton(
+                                      onClick = {
+                                          flashMode = when (flashMode) {
+                                              ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_AUTO
+                                              ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
+                                              else -> ImageCapture.FLASH_MODE_OFF
+                                          }
+                                      },
+                                      modifier = Modifier.size(30.dp)
+                                  ) {
+                                      val fIcon = when (flashMode) {
+                                          ImageCapture.FLASH_MODE_ON -> Icons.Default.FlashOn
+                                          ImageCapture.FLASH_MODE_AUTO -> Icons.Default.FlashAuto
+                                          else -> Icons.Default.FlashOff
+                                      }
+                                      Icon(
+                                          fIcon,
+                                          contentDescription = "Flash",
+                                          tint = if (flashMode != ImageCapture.FLASH_MODE_OFF) ChampagneGold else Color.White.copy(alpha = 0.65f),
+                                          modifier = Modifier.size(16.dp)
+                                      )
+                                  }
+                                  IconButton(
+                                      onClick = { showGrid = !showGrid },
+                                      modifier = Modifier.size(30.dp)
+                                  ) {
+                                      Icon(
+                                          if (showGrid) Icons.Default.GridOn else Icons.Default.GridOff,
+                                          contentDescription = "Grid",
+                                          tint = if (showGrid) ChampagneGold else Color.White.copy(alpha = 0.65f),
+                                          modifier = Modifier.size(16.dp)
+                                      )
+                                  }
                               }
-                              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+                              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                                   Text("${focalLengthMm}mm", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Light)
                                   Text("|", color = Color.DarkGray, fontSize = 11.sp)
                                   Text(
@@ -1476,32 +1874,97 @@ jobs:
                           .weight(1f)
                           .clip(RoundedCornerShape(6.dp))
                           .background(Color.Black)
-                          .pointerInput(Unit) {
-                              detectTapGestures { offset ->
-                                  if (size.width > 0 && size.height > 0) {
-                                      focusNormX = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                      focusNormY = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
+                          .pointerInput(maxZoomSupported) {
+                              detectTransformGestures { _, _, zoomChange, _ ->
+                                  if (zoomChange != 1f) {
+                                      selectedZoom = (selectedZoom * zoomChange).coerceIn(1f, maxZoomSupported)
                                   }
-                                  tapIndicator = offset
-                                  val factory = previewView.meteringPointFactory
-                                  val point = factory.createPoint(offset.x, offset.y)
-                                  camera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
                               }
+                          }
+                          .pointerInput(Unit) {
+                              detectTapGestures(
+                                  onTap = { offset ->
+                                      isAeAfLocked = false
+                                      if (size.width > 0 && size.height > 0) {
+                                          focusNormX = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                          focusNormY = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                      }
+                                      tapIndicator = offset
+                                      val point = previewView.meteringPointFactory.createPoint(offset.x, offset.y)
+                                      camera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
+                                  },
+                                  onLongPress = { offset ->
+                                      isAeAfLocked = true
+                                      if (size.width > 0 && size.height > 0) {
+                                          focusNormX = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                          focusNormY = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                      }
+                                      tapIndicator = offset
+                                      val point = previewView.meteringPointFactory.createPoint(offset.x, offset.y)
+                                      val lockedAction = FocusMeteringAction.Builder(point).disableAutoCancel().build()
+                                      camera?.cameraControl?.startFocusAndMetering(lockedAction)
+                                  }
+                              )
                           }
                   ) {
                       AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
 
+                      // Rule-of-Thirds Grid Overlay
+                      if (showGrid) {
+                          Canvas(modifier = Modifier.fillMaxSize()) {
+                              val gridColor = Color.White.copy(alpha = 0.22f)
+                              val stroke = 1.dp.toPx()
+                              drawLine(gridColor, Offset(size.width / 3f, 0f), Offset(size.width / 3f, size.height), stroke)
+                              drawLine(gridColor, Offset(size.width * 2f / 3f, 0f), Offset(size.width * 2f / 3f, size.height), stroke)
+                              drawLine(gridColor, Offset(0f, size.height / 3f), Offset(size.width, size.height / 3f), stroke)
+                              drawLine(gridColor, Offset(0f, size.height * 2f / 3f), Offset(size.width, size.height * 2f / 3f), stroke)
+                          }
+                      }
+
+                      // Focus / AE-AF Lock Reticle
                       tapIndicator?.let { pos ->
                           Canvas(modifier = Modifier.fillMaxSize()) {
                               drawCircle(
                                   color = ChampagneGold,
-                                  radius = 34.dp.toPx(),
+                                  radius = 32.dp.toPx(),
                                   center = pos,
                                   style = Stroke(width = 1.6.dp.toPx())
                               )
+                              if (isAeAfLocked) {
+                                  drawCircle(
+                                      color = ChampagneGold.copy(alpha = 0.55f),
+                                      radius = 40.dp.toPx(),
+                                      center = pos,
+                                      style = Stroke(width = 1.dp.toPx())
+                                  )
+                              }
                           }
                       }
 
+                      // AE/AF Lock pill
+                      if (isAeAfLocked) {
+                          Row(
+                              modifier = Modifier
+                                  .align(Alignment.TopCenter)
+                                  .padding(top = 12.dp)
+                                  .clip(RoundedCornerShape(14.dp))
+                                  .background(CharcoalGlass)
+                                  .border(0.8.dp, ChampagneGold, RoundedCornerShape(14.dp))
+                                  .clickable {
+                                      isAeAfLocked = false
+                                      tapIndicator = null
+                                      camera?.cameraControl?.cancelFocusAndMetering()
+                                  }
+                                  .padding(horizontal = 10.dp, vertical = 4.dp),
+                              verticalAlignment = Alignment.CenterVertically
+                          ) {
+                              Icon(Icons.Default.Lock, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(11.dp))
+                              Spacer(Modifier.width(4.dp))
+                              Text("AE/AF LOCK", color = ChampagneGold, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                          }
+                      }
+
+                      // Horizon Level Line in Video mode
                       if (currentMode == CameraMode.VIDEO) {
                           val isLevel = abs(tiltDegrees) < 1.8f
                           Canvas(modifier = Modifier.fillMaxSize()) {
@@ -1516,11 +1979,12 @@ jobs:
                           }
                       }
 
+                      // Non-blocking processing status pill
                       if (isCapturingBurst || bgProcessingCount > 0) {
                           Box(
                               modifier = Modifier
                                   .align(Alignment.TopCenter)
-                                  .padding(top = 14.dp)
+                                  .padding(top = if (isAeAfLocked) 44.dp else 14.dp)
                                   .clip(RoundedCornerShape(16.dp))
                                   .background(CharcoalGlass)
                                   .border(0.7.dp, ChampagneGold.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
@@ -1529,12 +1993,44 @@ jobs:
                               val msg = if (isCapturingBurst) {
                                   "ถือนิ่งไว้สักครู่... $burstProgressText"
                               } else {
-                                  "กำลังประมวลผล Super-Res Deconv ($bgProcessingCount)..."
+                                  "กำลังประมวลผล HDR+ Super-Res ($bgProcessingCount)..."
                               }
                               Text(msg, color = ChampagneGold, fontSize = 11.sp)
                           }
                       }
 
+                      // Bottom-left Luxury Color Profile cycle chip
+                      if (currentMode != CameraMode.VIDEO) {
+                          Box(
+                              modifier = Modifier
+                                  .align(Alignment.BottomStart)
+                                  .padding(start = 14.dp, bottom = 18.dp)
+                                  .clip(RoundedCornerShape(18.dp))
+                                  .background(CharcoalGlass)
+                                  .border(
+                                      0.8.dp,
+                                      if (colorProfile != ColorProfile.NATURAL) ChampagneGold else SubtleBorder,
+                                      RoundedCornerShape(18.dp)
+                                  )
+                                  .clickable {
+                                      val vals = ColorProfile.entries
+                                      colorProfile = vals[(colorProfile.ordinal + 1) % vals.size]
+                                  }
+                                  .padding(horizontal = 10.dp, vertical = 7.dp)
+                          ) {
+                              Text(
+                                  colorProfile.label,
+                                  color = if (colorProfile != ColorProfile.NATURAL) ChampagneGold else Color.White.copy(alpha = 0.85f),
+                                  fontSize = 10.sp,
+                                  letterSpacing = 0.8.sp,
+                                  fontWeight = FontWeight.Medium
+                              )
+                          }
+                      }
+
+                      // Bottom-center Zoom Selector Pill (1x, 2x, 3x, 4x + custom pinch indicator)
+                      val presets = listOf(1f, 2f, 3f, 4f)
+                      val isCustomZoom = presets.none { abs(it - selectedZoom) < 0.08f }
                       Row(
                           modifier = Modifier
                               .align(Alignment.BottomCenter)
@@ -1543,51 +2039,80 @@ jobs:
                               .background(CharcoalGlass)
                               .border(0.8.dp, SubtleBorder, RoundedCornerShape(24.dp))
                               .padding(horizontal = 6.dp, vertical = 4.dp),
-                          horizontalArrangement = Arrangement.spacedBy(4.dp)
+                          horizontalArrangement = Arrangement.spacedBy(3.dp),
+                          verticalAlignment = Alignment.CenterVertically
                       ) {
-                          listOf(1f, 2f, 3f, 4f).forEach { z ->
-                              val active = selectedZoom == z
+                          presets.forEach { z ->
+                              val active = !isCustomZoom && abs(selectedZoom - z) < 0.08f
                               Box(
                                   modifier = Modifier
                                       .clip(CircleShape)
                                       .background(if (active) ChampagneGold.copy(alpha = 0.22f) else Color.Transparent)
                                       .border(if (active) 1.dp else 0.dp, if (active) ChampagneGold else Color.Transparent, CircleShape)
                                       .clickable { selectedZoom = z }
-                                      .padding(horizontal = 12.dp, vertical = 6.dp)
+                                      .padding(horizontal = 10.dp, vertical = 6.dp)
                               ) {
                                   Text(
                                       "${z.toInt()}x",
                                       color = if (active) ChampagneGold else Color.White.copy(alpha = 0.75f),
-                                      fontSize = 12.sp,
+                                      fontSize = 11.sp,
                                       fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                  )
+                              }
+                          }
+                          if (isCustomZoom) {
+                              Box(
+                                  modifier = Modifier
+                                      .clip(CircleShape)
+                                      .background(ChampagneGold.copy(alpha = 0.25f))
+                                      .border(1.dp, ChampagneGold, CircleShape)
+                                      .padding(horizontal = 9.dp, vertical = 6.dp)
+                              ) {
+                                  Text(
+                                      String.format(Locale.US, "%.1fx", selectedZoom),
+                                      color = ChampagneGold,
+                                      fontSize = 11.sp,
+                                      fontWeight = FontWeight.SemiBold
                                   )
                               }
                           }
                       }
 
+                      // Bottom-right Live Gallery Thumbnail Button
                       if (lastSavedUri != null && currentMode != CameraMode.VIDEO) {
-                          IconButton(
-                              onClick = {
-                                  lastSavedUri?.let { uri ->
-                                      try {
-                                          val intent = Intent(Intent.ACTION_VIEW).apply {
-                                              setDataAndType(uri, "image/jpeg")
-                                              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                          }
-                                          context.startActivity(intent)
-                                      } catch (_: Exception) {
-                                      }
-                                  }
-                              },
+                          Box(
                               modifier = Modifier
                                   .align(Alignment.BottomEnd)
-                                  .padding(end = 16.dp, bottom = 16.dp)
-                                  .size(40.dp)
+                                  .padding(end = 14.dp, bottom = 16.dp)
+                                  .size(42.dp)
                                   .clip(CircleShape)
                                   .background(CharcoalGlass)
-                                  .border(0.9.dp, ChampagneGold.copy(alpha = 0.7f), CircleShape)
+                                  .border(1.2.dp, ChampagneGold, CircleShape)
+                                  .clickable {
+                                      lastSavedUri?.let { uri ->
+                                          try {
+                                              val intent = Intent(Intent.ACTION_VIEW).apply {
+                                                  setDataAndType(uri, "image/jpeg")
+                                                  addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                              }
+                                              context.startActivity(intent)
+                                          } catch (_: Exception) {
+                                          }
+                                      }
+                                  },
+                              contentAlignment = Alignment.Center
                           ) {
-                              Icon(Icons.Default.PhotoLibrary, contentDescription = "Gallery", tint = ChampagneGold, modifier = Modifier.size(18.dp))
+                              val thumb = lastThumbBmp
+                              if (thumb != null && !thumb.isRecycled) {
+                                  Image(
+                                      bitmap = thumb.asImageBitmap(),
+                                      contentDescription = "Last photo",
+                                      contentScale = ContentScale.Crop,
+                                      modifier = Modifier.fillMaxSize().clip(CircleShape)
+                                  )
+                              } else {
+                                  Icon(Icons.Default.PhotoLibrary, contentDescription = "Gallery", tint = ChampagneGold, modifier = Modifier.size(18.dp))
+                              }
                           }
                       }
                   }
@@ -1597,7 +2122,7 @@ jobs:
                       modifier = Modifier
                           .fillMaxWidth()
                           .background(ObsidianBlack)
-                          .padding(top = 12.dp, bottom = 14.dp),
+                          .padding(top = 10.dp, bottom = 14.dp),
                       horizontalAlignment = Alignment.CenterHorizontally
                   ) {
                       when (currentMode) {
@@ -1612,24 +2137,107 @@ jobs:
                               LuxuryApertureDial(fStop = fStop, onFStopChange = { fStop = it })
                           }
                           CameraMode.PRO -> {
+                              // Pro Manual Parameter Tabs (EV / ISO / SS / WB + AUTO Reset)
                               Row(
-                                  modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp),
+                                  modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                                  horizontalArrangement = Arrangement.SpaceBetween,
                                   verticalAlignment = Alignment.CenterVertically
                               ) {
-                                  Text("EV ${if (evIndex > 0) "+$evIndex" else "$evIndex"}", color = ChampagneGold, fontSize = 12.sp, modifier = Modifier.width(52.dp))
-                                  Slider(
-                                      value = evIndex.toFloat(),
-                                      onValueChange = { evIndex = it.roundToInt() },
-                                      valueRange = -6f..6f,
-                                      colors = SliderDefaults.colors(thumbColor = ChampagneGold, activeTrackColor = ChampagneGold)
+                                  ProTab.entries.forEach { tab ->
+                                      val sel = activeProTab == tab
+                                      val valText = when (tab) {
+                                          ProTab.EV -> if (isManualExposure) "MAN" else if (evIndex > 0) "+$evIndex" else "$evIndex"
+                                          ProTab.ISO -> if (isManualExposure) "${IsoSteps[isoIdx]}" else "AUTO"
+                                          ProTab.SHUTTER -> if (isManualExposure) ShutterSpeedList[shutterIdx].first else "AUTO"
+                                          ProTab.WB -> wbPreset.label
+                                      }
+                                      Column(
+                                          horizontalAlignment = Alignment.CenterHorizontally,
+                                          modifier = Modifier
+                                              .clip(RoundedCornerShape(8.dp))
+                                              .background(if (sel) CharcoalGlass else Color.Transparent)
+                                              .border(if (sel) 0.8.dp else 0.dp, if (sel) ChampagneGold else Color.Transparent, RoundedCornerShape(8.dp))
+                                              .clickable { activeProTab = tab }
+                                              .padding(horizontal = 10.dp, vertical = 4.dp)
+                                      ) {
+                                          Text(tab.label, color = if (sel) ChampagneGold else Color.Gray, fontSize = 9.sp, letterSpacing = 0.8.sp)
+                                          Text(valText, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                      }
+                                  }
+                                  StatusChip(
+                                      text = "AUTO",
+                                      isGold = !isManualExposure && wbPreset == WbPreset.AUTO && evIndex == 0,
+                                      onClick = {
+                                          isManualExposure = false
+                                          evIndex = 0
+                                          wbPreset = WbPreset.AUTO
+                                      }
                                   )
+                              }
+
+                              Spacer(Modifier.height(4.dp))
+
+                              when (activeProTab) {
+                                  ProTab.EV -> {
+                                      Slider(
+                                          value = evIndex.toFloat(),
+                                          onValueChange = {
+                                              isManualExposure = false
+                                              evIndex = it.roundToInt()
+                                          },
+                                          valueRange = -6f..6f,
+                                          modifier = Modifier.padding(horizontal = 26.dp).height(28.dp),
+                                          colors = SliderDefaults.colors(thumbColor = ChampagneGold, activeTrackColor = ChampagneGold)
+                                      )
+                                  }
+                                  ProTab.ISO -> {
+                                      Slider(
+                                          value = isoIdx.toFloat(),
+                                          onValueChange = {
+                                              isManualExposure = true
+                                              isoIdx = it.roundToInt().coerceIn(0, IsoSteps.lastIndex)
+                                          },
+                                          valueRange = 0f..IsoSteps.lastIndex.toFloat(),
+                                          steps = IsoSteps.size - 2,
+                                          modifier = Modifier.padding(horizontal = 26.dp).height(28.dp),
+                                          colors = SliderDefaults.colors(thumbColor = ChampagneGold, activeTrackColor = ChampagneGold)
+                                      )
+                                  }
+                                  ProTab.SHUTTER -> {
+                                      Slider(
+                                          value = shutterIdx.toFloat(),
+                                          onValueChange = {
+                                              isManualExposure = true
+                                              shutterIdx = it.roundToInt().coerceIn(0, ShutterSpeedList.lastIndex)
+                                          },
+                                          valueRange = 0f..ShutterSpeedList.lastIndex.toFloat(),
+                                          steps = ShutterSpeedList.size - 2,
+                                          modifier = Modifier.padding(horizontal = 26.dp).height(28.dp),
+                                          colors = SliderDefaults.colors(thumbColor = ChampagneGold, activeTrackColor = ChampagneGold)
+                                      )
+                                  }
+                                  ProTab.WB -> {
+                                      Row(
+                                          modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                                          horizontalArrangement = Arrangement.SpaceEvenly
+                                      ) {
+                                          WbPreset.entries.forEach { preset ->
+                                              StatusChip(
+                                                  text = preset.label,
+                                                  isGold = wbPreset == preset,
+                                                  onClick = { wbPreset = preset }
+                                              )
+                                          }
+                                      }
+                                  }
                               }
                           }
                           else -> Spacer(Modifier.height(22.dp))
                       }
 
-                      Spacer(Modifier.height(14.dp))
+                      Spacer(Modifier.height(12.dp))
 
+                      // SHUTTER ROW
                       Row(
                           modifier = Modifier.fillMaxWidth().padding(horizontal = 36.dp),
                           horizontalArrangement = Arrangement.SpaceBetween,
@@ -1689,42 +2297,83 @@ jobs:
                                           }
                                       } else {
                                           val ic = imageCapture ?: return@clickable
+                                          val cam = camera ?: return@clickable
                                           val snapZoom = selectedZoom
                                           val snapHdr = isHdrEnabled
+                                          val snapProfile = colorProfile
                                           val snapPortrait = currentMode == CameraMode.PORTRAIT_ZOOM
                                           val snapFStop = fStop
                                           val snapFx = focusNormX
                                           val snapFy = focusNormY
                                           val snapPrefix = currentMode.name
-                                          val burstTarget = when {
+                                          val snapBaseEv = evIndex
+                                          val canPhysicalBracket = isSuperResEnabled && snapHdr && !isManualExposure && flashMode == ImageCapture.FLASH_MODE_OFF
+                                          val baseCount = when {
                                               !isSuperResEnabled -> 1
+                                              canPhysicalBracket -> 3
                                               snapZoom >= 2.5f -> 5
                                               else -> 3
                                           }
+                                          val totalExpected = baseCount + if (canPhysicalBracket) 2 else 0
 
                                           scope.launch {
                                               isCapturingBurst = true
-                                              val capturedMats = ArrayList<Mat>(burstTarget)
-                                              for (idx in 1..burstTarget) {
-                                                  burstProgressText = "$idx/$burstTarget"
-                                                  val mat = captureSingleMatFrame(context, ic)
-                                                  if (mat != null) capturedMats.add(mat)
-                                              }
-                                              isCapturingBurst = false
-                                              burstProgressText = ""
+                                              val baseMats = ArrayList<Mat>(baseCount)
+                                              var underMat: Mat? = null
+                                              var overMat: Mat? = null
 
-                                              if (capturedMats.isEmpty()) {
+                                              try {
+                                                  for (idx in 1..baseCount) {
+                                                      burstProgressText = "$idx/$totalExpected"
+                                                      val mat = captureSingleMatFrame(context, ic)
+                                                      if (mat != null) baseMats.add(mat)
+                                                  }
+
+                                                  if (canPhysicalBracket && baseMats.isNotEmpty()) {
+                                                      val evRange = cam.cameraInfo.exposureState.exposureCompensationRange
+                                                      val evStep = max(0.1f, cam.cameraInfo.exposureState.exposureCompensationStep.toFloat())
+                                                      val underEv = (snapBaseEv + (-1.6f / evStep).roundToInt()).coerceIn(evRange.lower, evRange.upper)
+                                                      val overEv = (snapBaseEv + (1.3f / evStep).roundToInt()).coerceIn(evRange.lower, evRange.upper)
+
+                                                      if (underEv < snapBaseEv) {
+                                                          burstProgressText = "${baseCount + 1}/$totalExpected (-EV)"
+                                                          setEvAndAwait(context, cam, underEv)
+                                                          delay(130)
+                                                          underMat = captureSingleMatFrame(context, ic)
+                                                      }
+                                                      if (overEv > snapBaseEv) {
+                                                          burstProgressText = "$totalExpected/$totalExpected (+EV)"
+                                                          setEvAndAwait(context, cam, overEv)
+                                                          delay(130)
+                                                          overMat = captureSingleMatFrame(context, ic)
+                                                      }
+                                                  }
+                                              } finally {
+                                                  if (canPhysicalBracket) {
+                                                      val evRange = cam.cameraInfo.exposureState.exposureCompensationRange
+                                                      cam.cameraControl.setExposureCompensationIndex(snapBaseEv.coerceIn(evRange.lower, evRange.upper))
+                                                  }
+                                                  isCapturingBurst = false
+                                                  burstProgressText = ""
+                                              }
+
+                                              if (baseMats.isEmpty()) {
+                                                  underMat?.release()
+                                                  overMat?.release()
                                                   Toast.makeText(context, "ถ่ายภาพไม่สำเร็จ", Toast.LENGTH_SHORT).show()
                                                   return@launch
                                               }
 
                                               bgProcessingCount++
                                               launch {
-                                                  val res = AuraEngine.processBurstAndSave(
+                                                  val res = AuraEngine.processProBurstAndSave(
                                                       context = context,
-                                                      frames = capturedMats,
+                                                      baseFrames = baseMats,
+                                                      underMat = underMat,
+                                                      overMat = overMat,
                                                       zoomRatio = snapZoom,
                                                       enableHdr = snapHdr,
+                                                      colorProfile = snapProfile,
                                                       isPortrait = snapPortrait,
                                                       fStop = snapFStop,
                                                       focusX = snapFx,
@@ -1734,10 +2383,15 @@ jobs:
                                                   bgProcessingCount = (bgProcessingCount - 1).coerceAtLeast(0)
                                                   if (res.uri != null) {
                                                       lastSavedUri = res.uri
+                                                      res.thumbnail?.let { newThumb ->
+                                                          lastThumbBmp = newThumb
+                                                      }
                                                       val summary = buildString {
-                                                          append("บันทึกแล้ว (${res.mergedFrames}F ECC Super-Res")
-                                                          if (snapHdr) append(" + Dehaze HDR")
+                                                          append("บันทึกแล้ว (${res.mergedFrames}F Super-Res")
+                                                          if (res.usedPhysicalHdr) append(" + True EV HDR")
+                                                          else if (snapHdr) append(" + HDR+")
                                                           if (snapPortrait) append(if (res.usedAiDepth) " + Depth Bokeh" else " + Focal Bokeh")
+                                                          if (snapProfile != ColorProfile.NATURAL) append(" [${snapProfile.label}]")
                                                           append(")")
                                                       }
                                                       Toast.makeText(context, summary, Toast.LENGTH_SHORT).show()
@@ -1763,7 +2417,7 @@ jobs:
                                   if (currentMode == CameraMode.VIDEO) {
                                       isMicEnabled = !isMicEnabled
                                   } else {
-                                      currentMode = CameraMode.PRO
+                                      currentMode = if (currentMode == CameraMode.PRO) CameraMode.PHOTO else CameraMode.PRO
                                   }
                               },
                               modifier = Modifier
@@ -1777,12 +2431,18 @@ jobs:
                                   currentMode == CameraMode.VIDEO && !isMicEnabled -> Icons.Default.MicOff
                                   else -> Icons.Default.Tune
                               }
-                              Icon(icon, contentDescription = "Option", tint = if (currentMode == CameraMode.VIDEO && !isMicEnabled) Color.Gray else Color.White, modifier = Modifier.size(20.dp))
+                              Icon(
+                                  icon,
+                                  contentDescription = "Option",
+                                  tint = if (currentMode == CameraMode.PRO) ChampagneGold else if (currentMode == CameraMode.VIDEO && !isMicEnabled) Color.Gray else Color.White,
+                                  modifier = Modifier.size(20.dp)
+                              )
                           }
                       }
 
-                      Spacer(Modifier.height(18.dp))
+                      Spacer(Modifier.height(16.dp))
 
+                      // MODE SELECTOR
                       Row(
                           modifier = Modifier.fillMaxWidth(),
                           horizontalArrangement = Arrangement.SpaceEvenly
@@ -1869,5 +2529,5 @@ jobs:
       - name: Upload AuraCam A55 APK
         uses: actions/upload-artifact@v4
         with:
-          name: AuraCam-A55-v2.1-SuperRes-APK
+          name: AuraCam-A55-v3.0-UltraPro-APK
           path: app/build/outputs/apk/debug/app-debug.apk
